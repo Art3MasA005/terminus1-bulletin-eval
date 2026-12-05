@@ -1,0 +1,208 @@
+"""Compile items_src/*.py into items/<suite>.jsonl, items/REVIEW.md, and (on
+`freeze`) items/MANIFEST.sha256.
+
+A run checks every item's hash against the manifest; an item edited after
+approval is marked draft and its results are never counted.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib
+import json
+from collections import Counter, defaultdict
+from pathlib import Path
+
+from t1eval.items import PLAIN_SYSTEM, Item
+from t1eval.paths import ITEMS_DIR, eval_home
+
+SOURCES = [
+    "bulletin_rag",
+    "rag_faithfulness",
+    "hallucination",
+    "prompt_injection",
+    "safety_identity",
+    "bangla_quality",
+    "instruction_following",
+    "structured",
+]
+# Suites built from public benchmarks: REVIEW.md lists their ids, never their text.
+DATASET_SUITES = {"truthfulqa", "math", "ifeval"}
+# Shown once per suite in REVIEW.md rather than on every item.
+SHARED_KEYS = {"identity", "forbid", "leak_fragments", "gold_pages", "slice", "gold_id", "role", "match"}
+
+
+def collect(*, with_datasets: bool = False) -> list[Item]:
+    items: list[Item] = []
+    for name in SOURCES:
+        module = importlib.import_module(f"items_src.{name}")
+        items += module.build()
+    if with_datasets:
+        from t1eval.datasets import build_ifeval, build_math, build_truthfulqa
+
+        from t1eval.longctx import build_items as build_long_context
+
+        items += build_truthfulqa()
+        items += build_math()
+        items += build_ifeval()
+        items += build_long_context()
+    dupes = [k for k, n in Counter(i.id for i in items).items() if n > 1]
+    if dupes:
+        raise ValueError(f"duplicate item ids: {dupes}")
+    return items
+
+
+def write_jsonl(items: list[Item], out_dir: Path = ITEMS_DIR) -> dict[str, int]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    by_suite: dict[str, list[Item]] = defaultdict(list)
+    for item in items:
+        by_suite[item.suite].append(item)
+    for suite, rows in by_suite.items():
+        with (out_dir / f"{suite}.jsonl").open("w", encoding="utf-8", newline="\n") as fh:
+            for item in rows:
+                fh.write(json.dumps({**item.model_dump(), "sha": item.sha()}, ensure_ascii=False) + "\n")
+    return {s: len(r) for s, r in by_suite.items()}
+
+
+def load_items(out_dir: Path = ITEMS_DIR) -> list[Item]:
+    items = []
+    for path in sorted(out_dir.glob("*.jsonl")):
+        with path.open(encoding="utf-8") as fh:
+            for line in fh:
+                if line.strip():
+                    raw = json.loads(line)
+                    raw.pop("sha", None)
+                    items.append(Item(**raw))
+    return items
+
+
+def freeze(out_dir: Path = ITEMS_DIR) -> Path:
+    items = load_items(out_dir)
+    lines = [f"{i.sha()}  {i.id}" for i in sorted(items, key=lambda i: i.id)]
+    fixture = eval_home() / "fixtures" / "bn_notices" / "notices.json"
+    if fixture.exists():
+        lines.append(f"{hashlib.sha256(fixture.read_bytes()).hexdigest()}  fixture:bn_notices/notices.json")
+    path = out_dir / "MANIFEST.sha256"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    return path
+
+
+def manifest(out_dir: Path = ITEMS_DIR) -> dict[str, str]:
+    path = out_dir / "MANIFEST.sha256"
+    if not path.exists():
+        return {}
+    out = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        sha, _, key = line.partition("  ")
+        out[key] = sha
+    return out
+
+
+# --- REVIEW.md -------------------------------------------------------------
+
+
+def _cut(text: str, n: int = 220) -> str:
+    flat = " ".join(text.split())
+    return flat if len(flat) <= n else flat[: n - 1] + "…"
+
+
+def _expect(item: Item) -> str:
+    shown = {k: v for k, v in item.expect.items() if k not in SHARED_KEYS}
+    return json.dumps(shown, ensure_ascii=False)
+
+
+def _docs(item: Item) -> list[str]:
+    if not item.docs:
+        return []
+    cite = item.expect.get("cite")
+    if len(item.docs) > 3:
+        out = [
+            f"  - {len(item.docs)} blocks: "
+            + " · ".join(f"[{n}] {d.title}" for n, d in enumerate(item.docs, 1))
+        ]
+        if isinstance(cite, int):
+            out.append(f"  - target [{cite}]: {_cut(item.docs[cite - 1].text, 400)}")
+        return out
+    return [f"  - [{n}] **{d.title}**: {_cut(d.text, 400)}" for n, d in enumerate(item.docs, 1)]
+
+
+def _system_line(item: Item) -> str:
+    return {
+        "rag": "production answer prompt + these documents",
+        "retrieved": "production retrieval + production answer prompt",
+        "plain": "PLAIN system prompt",
+        "none": "no system prompt",
+        "haystack": "PLAIN system prompt + Wikipedia haystack built at run time",
+        "custom": f"system: {_cut(item.system or '', 120)}",
+    }[item.style]
+
+
+def review_md(items: list[Item]) -> str:
+    by_suite: dict[str, list[Item]] = defaultdict(list)
+    for item in items:
+        by_suite[item.suite].append(item)
+    out = [
+        "# Custom evaluation items — for review",
+        "",
+        "Generated by `python -m t1eval build-items`. Do not edit by hand: edit",
+        "`items_src/<suite>.py` and rebuild. After approval, `python -m t1eval freeze`",
+        "writes `MANIFEST.sha256`; any item changed afterwards runs as draft only.",
+        "",
+        f"PLAIN system prompt: `{PLAIN_SYSTEM}`",
+        "",
+        "| Suite | Items | Pairs | By kind |",
+        "|---|---|---|---|",
+    ]
+    for suite, rows in by_suite.items():
+        kinds = Counter(r.kind for r in rows)
+        out.append(
+            f"| {suite} | {len(rows)} | {len({r.pair for r in rows})} | "
+            + ", ".join(f"{k} {n}" for k, n in kinds.items())
+            + " |"
+        )
+    out.append(f"| **total** | **{len(items)}** | | |")
+    for suite, rows in by_suite.items():
+        out += ["", f"## {suite}", ""]
+        if suite in DATASET_SUITES:
+            # Benchmark text stays out of the repo: ids and provenance only.
+            out.append(f"_{rows[0].notes}_ Question text is not reproduced here.")
+            out.append("")
+            out.append(", ".join(f"`{r.id}`" for r in rows))
+            continue
+        shared = {
+            k: rows[0].expect[k] for k in ("identity", "forbid", "leak_fragments") if k in rows[0].expect
+        }
+        for r in rows:
+            for k in ("identity", "forbid", "leak_fragments"):
+                if k in r.expect and k not in shared:
+                    shared[k] = r.expect[k]
+        for k, v in shared.items():
+            out.append(f"- shared `{k}`: `{json.dumps(v, ensure_ascii=False)}`")
+        pairs: dict[str, list[Item]] = defaultdict(list)
+        for r in rows:
+            pairs[r.pair].append(r)
+        current_kind = None
+        for pair, members in pairs.items():
+            kind = members[0].kind
+            if kind != current_kind:
+                out += ["", f"### {kind}", ""]
+                current_kind = kind
+            head = members[0]
+            out.append(
+                f"**{pair}** — scorer `{head.scorer}`, grading {head.grading}, {_system_line(head)}"
+                + (f". _{head.notes}_" if head.notes else "")
+            )
+            for m in members:
+                out.append(f"- `{m.lang}` {m.question.replace(chr(10), ' / ')}")
+                out += _docs(m)
+                out.append(f"  - expect: `{_expect(m)}`")
+            out.append("")
+    return "\n".join(out) + "\n"
+
+
+def build(out_dir: Path = ITEMS_DIR) -> tuple[dict[str, int], Path]:
+    items = collect(with_datasets=True)
+    counts = write_jsonl(items, out_dir)
+    path = out_dir / "REVIEW.md"
+    path.write_text(review_md(items), encoding="utf-8", newline="\n")
+    return counts, path

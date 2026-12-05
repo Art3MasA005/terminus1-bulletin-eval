@@ -1,0 +1,6 @@
+spend_cap_usd: 5.00        # whole evaluation, all runs (ledger: $TERMINUS_EVAL_HOME/budget.json)
+bootstrap_n: 10000
+seed: 20261211
+terminus_port: 8080
+server_start_timeout_s: 240
+wsl_distro: Ubuntu

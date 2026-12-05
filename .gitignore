@@ -1,0 +1,26 @@
+# Never commit model files, vendor material, raw runs or secrets.
+*.gguf
+*.safetensors
+*.bin
+**/chat_template.jinja
+.env
+.env.*
+
+# Raw data lives in $TERMINUS_EVAL_HOME, outside the repository.
+runs/
+keys/
+contexts/
+datasets/
+grading/
+cache/
+
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.venv/
+
+# generated scores stay out of the public repository
+harness/report/
+harness/REPORT.md
+harness/EXEC_SUMMARY.md

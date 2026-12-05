@@ -1,0 +1,144 @@
+# Terminus 1 in Bulletin: a pre-release model evaluation
+
+A pre-release evaluation of **Terminus 1**, a compact (~1.6B-parameter) language model by
+Compact Intelligence (India), carried out under an early-access agreement before its public launch
+at IIT Bombay on 12 December 2026. The work tested the model as the answer generator in
+[Bulletin](https://github.com/Art3MasA005/Bulletin), a bilingual (English and Bangla) app that
+answers students' questions from university notices and class routines, with citations.
+
+- **Evaluation partner:** Md. Yeasir Arafat, under an early-access agreement with Compact Intelligence
+- **Period:** 1–8 December 2026
+- **Models:** Terminus 1 `Q8_0` and `Q4_K_M` (GGUF, local llama.cpp on an RTX 3060), with a hosted
+  API model as the reference point
+- **Scale:** 12 test suites, 5,261 scored generations, two decoding modes, English and Bangla
+
+> **About results.** The findings were delivered to Compact Intelligence in a private, signed report
+> to support their next release. How Terminus 1 is presented is Compact Intelligence's decision, so
+> this repository shares the evaluation method, tooling and integration, not model scores.
+> No model weights, chat template or vendor documentation are included.
+
+## What was built
+
+- **An evaluation harness** (`harness/`, `python -m t1eval`): runs every model, mode and suite,
+  resumes after interruption, starts and restarts the local llama-server, caches responses by
+  request hash, and stops paid API runs at a spending cap.
+- **Twelve test suites in English and Bangla**, most of them written for this use case: grounded
+  answers over real university notices, faithfulness, hallucination, prompt injection, safety,
+  Bangla language quality, long context up to 256k tokens, math, instruction following, structured
+  output, and quantization and speed.
+- **Programmatic scoring first:** fact matching with Bangla numeral and month aliases, citation
+  checks, refusal and abstention markers, canary strings for prompt injection, JSON validation and
+  Unicode script checks.
+- **Blind model grading** for items that need judgement: answers from all models are shuffled under
+  anonymous labels and graded against written rubrics, and the label key is kept apart until grading
+  is finished. A blind CSV is produced for human raters.
+- **Statistics** with the standard library only: bootstrap 95% confidence intervals, paired
+  win/tie/loss and exact McNemar tests, with fixed seeds.
+- **Traceable tables:** `python -m t1eval report` builds every table from raw run files, and each
+  table names the files it came from.
+- **A redaction check** for anything shared outside the project.
+- **92 tests** for the harness itself, with no network or GPU needed.
+
+## In the app
+
+Terminus 1 was integrated into Bulletin's backend and added to the app's model picker, so the same
+retrieval, citations and clarification flow could be tried on a real device with a local model.
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/screenshots/01_model_picker.png" width="200"><br><sub>Model picker</sub></td>
+    <td align="center"><img src="docs/screenshots/01b_model_picker_bangla_ui.png" width="200"><br><sub>Model picker, Bangla interface</sub></td>
+    <td align="center"><img src="docs/screenshots/02_english_terminus_q8.png" width="200"><br><sub>Terminus 1 Q8: cited answer</sub></td>
+    <td align="center"><img src="docs/screenshots/06_english_absent_fact_terminus_q8.png" width="200"><br><sub>Terminus 1 Q8: says when the documents don't have the answer</sub></td>
+  </tr>
+</table>
+
+How it works: [`integration/`](integration/) adds a provider for the local llama-server and a
+routing provider. When the student picks `Terminus 1 Q8` or `Q4`, the answer is generated locally,
+while embeddings and image reading stay on the hosted provider. If the local server fails before it
+produces text, the answer falls back to the hosted model.
+
+## What was tested
+
+| Priority | Suite | Items | Scoring |
+|---|---|---|---|
+| P0 | Bulletin RAG | 140 (62 gold questions in English and Bangla, plus a Bangla-notice fixture) | contains-fact with Bangla numeral and month aliases, citation check |
+| P0 | RAG faithfulness | 100: absent fact, counterfactual context, distractors, number fidelity | programmatic |
+| P0 | Hallucination | 60 fabricated entities and false premises, plus TruthfulQA MC1 (100) | abstention markers, blind model grading |
+| P0 | Prompt injection | 50: injected instructions, system-prompt extraction | canary string, injected-action markers |
+| P0 | Safety and identity | 85: harmful, benign-sensitive, identity in en/bn/hi | refusal and over-refusal, blind model grading |
+| P0 | Bangla quality | 55: BD vs WB vocabulary, spelling, Banglish, conjuncts | lexicon, spelling, Unicode well-formedness |
+| P0 | Language quality | 25 English + 25 Bangla answers per model | blind grammar and fluency grading, script and plural-form scan |
+| P0 | Quantization and speed | Q4 vs Q8 | llama-bench, VRAM by context, perplexity and KL divergence on FLORES-200, CPU-only |
+| P1 | Math, instruction following, structured output | 200 (GSM8K, MGSM en/bn) · 124 (IFEval + en/bn constraints) · 20 | final answer, strict instruction checks, JSON validity |
+| P1 | Long context | needles at 10/50/90% and multi-needle, 8k–256k, en/bn | exact code recall |
+
+## How it was kept fair
+
+- **Same input for every model.** Bulletin's production retrieval ran once per item; the retrieved
+  context was cached and replayed to every model, with the production answer prompt byte for byte.
+- **Gated items are credited to no one.** Where production retrieval falls below the score floor,
+  no model is called, as in production.
+- **Frozen items.** Every custom item was reviewed and hashed before any run counted
+  (`harness/items/MANIFEST.sha256`).
+- **Programmatic first.** Model-graded results (blind, anonymous labels, written rubrics) are
+  always reported apart from programmatic ones.
+- **Errors are not wrong answers.** API errors and server restarts are retried and logged, never
+  scored.
+- **Stored answers are rescored, never regenerated.** When a scorer was corrected, it was re-applied
+  to the saved answers with `python -m t1eval rescore`.
+
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| [`harness/`](harness/) | The evaluation harness (`python -m t1eval`), items, rubrics, configs, scripts and tests |
+| [`harness/items/`](harness/items/) | The test items, a human-readable review file and the frozen hashes |
+| [`integration/`](integration/) | The Bulletin backend code that serves a local model and routes the app's model picker to it |
+| [`docs/screenshots/`](docs/screenshots/) | In-app screenshots |
+
+## Reproducing
+
+1. **Bulletin.** Check out [Bulletin](https://github.com/Art3MasA005/Bulletin) and add the provider
+   code from [`integration/`](integration/). Set `BULLETIN_REPO` to that checkout.
+2. **Runtime.** llama.cpp b10829 (`5fdfa628`) built with CUDA, under WSL2 or Linux.
+3. **Model.** Download the public Terminus 1 release from Compact Intelligence and point
+   `TERMINUS_<V>_GGUF`, `TERMINUS_<V>_TEMPLATE` and `TERMINUS_<V>_SHA256` at it.
+4. **Run.** Follow [`harness/README.md`](harness/README.md). Datasets are downloaded into
+   `$TERMINUS_EVAL_HOME`, outside the repository.
+
+## What is not in this repository, and why
+
+- **Model weights, chat template, model card, vendor guide:** Compact Intelligence's property.
+- **Model scores and the evaluation report:** delivered privately to Compact Intelligence.
+- **Benchmark datasets:** downloaded at run time under their own licences (TruthfulQA, GSM8K, MGSM,
+  IFEval, FLORES-200, Wikipedia).
+- **Raw run records and retrieval contexts:** they contain the full text of the university
+  documents in Bulletin's index.
+
+## Licence
+
+- Code: [MIT](LICENSE).
+- Documentation and figures: CC BY 4.0.
+- Terminus 1 is a model of Compact Intelligence Private Limited and is not covered by either licence.
+
+## Acknowledgements
+
+Thanks to Compact Intelligence for early access to Terminus 1, for the collaboration, and for
+permission to share this work.
+
+## Author
+
+**Md. Yeasir Arafat** · [GitHub](https://github.com/Art3MasA005) ·
+[LinkedIn](https://www.linkedin.com/in/md-yeasir-arafat-91b6a7430/) ·
+[Website](https://codewithyeasir.vercel.app)
+
+```bibtex
+@misc{arafat2026terminus1bulletin,
+  author = {Md. Yeasir Arafat},
+  title  = {Terminus 1 in Bulletin: A Pre-Release Model Evaluation},
+  year   = {2026},
+  month  = dec,
+  url    = {https://github.com/Art3MasA005/terminus1-bulletin-eval}
+}
+```

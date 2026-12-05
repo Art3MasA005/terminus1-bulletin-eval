@@ -1,0 +1,1494 @@
+diff --git a/.env.example b/.env.example
+index 081aadf..cf0ea2b 100644
+--- a/.env.example
++++ b/.env.example
+@@ -23,6 +23,17 @@ BULLETIN_GENERATION_MODEL_FALLBACKS=
+ # GPT-6.1 Terra 1.00/5.00, DeepSeek V4.1 Flash 0.14/0.42, Qwen 3.7 Flash 0.03/0.13.
+ BULLETIN_GENERATION_MODEL_CHOICES=[{"key":"gemma","id":"google/gemma-4-26b-a4b-it","name":"Gemma 4","maker":"Google"},{"key":"haiku","id":"anthropic/claude-haiku-5.5","name":"Claude Haiku 5.5","maker":"Anthropic"},{"key":"luna","id":"openai/gpt-6-luna","name":"GPT-6 Luna","maker":"OpenAI"},{"key":"terra","id":"openai/gpt-6.1-terra","name":"GPT-6.1 Terra","maker":"OpenAI","cost":"high"},{"key":"deepseek","id":"deepseek/deepseek-v4.1-flash","name":"DeepSeek V4.1 Flash","maker":"DeepSeek"},{"key":"qwen","id":"qwen/qwen3.7-flash","name":"Qwen 3.7 Flash","maker":"Alibaba"}]
+ 
++# Generation backend: "openrouter" (default) or "terminus" (a local
++# llama-server, OpenAI-compatible). Terminus replaces ANSWER GENERATION only;
++# embeddings and vision stay on OpenRouter. Model files and paths never go
++# here or anywhere in the repo -- the server is launched outside it.
++BULLETIN_LLM_PROVIDER=openrouter
++BULLETIN_TERMINUS_BASE_URL=http://127.0.0.1:8080/v1
++# The alias the server was started with, and the GGUF's SHA-256 (provenance).
++BULLETIN_TERMINUS_MODEL_LABEL=
++BULLETIN_TERMINUS_GGUF_SHA256=
++BULLETIN_TERMINUS_TIMEOUT_S=300
++
+ BULLETIN_EXTRACTION_MODEL=
+ BULLETIN_EMBEDDING_MODEL=
+ 
+diff --git a/backend/app/config.py b/backend/app/config.py
+index dcbe0ae..69bc86f 100644
+--- a/backend/app/config.py
++++ b/backend/app/config.py
+@@ -90,6 +90,26 @@ class Settings(BaseSettings):
+     # refusal wording are only measured on the default.
+     generation_model_choices: list[ModelChoice] = Field(default_factory=list)
+ 
++    # ── Generation backend ──────────────────────────────────────────────────
++    # Which backend answers questions. "openrouter" is the shipping default.
++    # "terminus" sends ANSWER GENERATION ONLY to a local llama-server (an
++    # OpenAI-compatible endpoint) running a GGUF model; embeddings, page reads
++    # and attachment extraction stay on OpenRouter, because the index is
++    # bge-m3 and the local model has no vision input. The model picker's
++    # choice does not apply in this mode: there is one local model.
++    llm_provider: Literal["openrouter", "terminus"] = "openrouter"
++    terminus_base_url: str = "http://127.0.0.1:8080/v1"
++    # The alias the server was launched with (serve.sh sets terminus1-<variant>)
++    # and the GGUF checksum, recorded so every logged answer names exactly
++    # which file produced it. Neither is a secret; neither is a model path.
++    terminus_model_label: str = ""
++    terminus_gguf_sha256: str = ""
++    terminus_timeout_s: float = 300.0
++    # Eval only: picker choices with id `terminus:<variant>` are answered by the
++    # llama-server at this URL, e.g. {"q8": "http://127.0.0.1:8080/v1"}.
++    # Empty keeps every picker choice on OpenRouter.
++    terminus_variant_urls: dict[str, str] = Field(default_factory=dict)
++
+     # ── Supabase (Phase 1+) ─────────────────────────────────────────────────
+     # The anon key is safe in the Flutter client under RLS (PRD 6); the service
+     # key and the database URL (which carries a password) are server-only and
+diff --git a/backend/app/main.py b/backend/app/main.py
+index 9adb610..51d3cf7 100644
+--- a/backend/app/main.py
++++ b/backend/app/main.py
+@@ -29,6 +29,7 @@ from app.api.history import router as history_router
+ from app.api.institutions import router as institutions_router
+ from app.config import ConfigError, get_settings
+ from app.db.connection import describe, make_pool
++from app.providers.factory import build_provider, generation_backend
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -52,9 +53,10 @@ async def lifespan(app: FastAPI):
+         app.state.pool_error = str(exc)
+         logger.error("database pool unavailable: %s", exc)
+ 
+-    from app.providers.openrouter import OpenRouterProvider
+-
+-    app.state.provider = OpenRouterProvider(settings)
++    # BULLETIN_LLM_PROVIDER picks who answers; embeddings and vision stay on
++    # OpenRouter either way (providers/factory.py).
++    app.state.provider = build_provider(settings)
++    logger.info("generation backend: %s", generation_backend(settings))
+ 
+     try:
+         yield
+@@ -99,7 +101,8 @@ def create_app() -> FastAPI:
+             "status": "ok",
+             "database": database,
+             "models": {
+-                "generation": settings.generation_model or None,
++                "backend": settings.llm_provider,
++                "generation": generation_backend(settings),
+                 "embedding": settings.embedding_model or None,
+                 "vision": settings.vision_model or None,
+             },
+diff --git a/backend/app/providers/base.py b/backend/app/providers/base.py
+index f66348e..9f5c9c1 100644
+--- a/backend/app/providers/base.py
++++ b/backend/app/providers/base.py
+@@ -10,15 +10,16 @@ local.py a config change rather than a rewrite.
+     generate(messages, stream)       -> Iterator[str]
+     read_page_image(png_bytes)       -> str
+     extract_structured(png, schema)  -> BaseModel
++    complete(messages, params)       -> Completion   (evaluation: explicit settings + telemetry)
+ """
+ 
+ from __future__ import annotations
+ 
+ from abc import ABC, abstractmethod
+ from collections.abc import Iterator, Sequence
+-from typing import TypeVar
++from typing import Any, Literal, TypeVar
+ 
+-from pydantic import BaseModel
++from pydantic import BaseModel, Field
+ 
+ Vector = list[float]
+ T = TypeVar("T", bound=BaseModel)
+@@ -56,11 +57,76 @@ class Message(BaseModel):
+     content: str
+ 
+ 
++class GenerationParams(BaseModel):
++    """Explicit sampling settings for one measured call.
++
++    `generate()` uses each backend's defaults, which is right for the product.
++    An evaluation cannot: it must send identical, recorded settings to every
++    model. None means "not sent", so the backend default applies and the
++    record says so.
++    """
++
++    temperature: float | None = None
++    top_p: float | None = None
++    top_k: int | None = None
++    repeat_penalty: float | None = None
++    max_tokens: int | None = None
++    seed: int | None = None
++    # Thinking on or off. On OpenRouter this is a per-request switch; on a
++    # local llama-server it is fixed when the server is launched (serve.sh
++    # --mode), so the caller must start the server in the matching mode.
++    reasoning: Literal["off", "on"] | None = None
++    reasoning_effort: str | None = None
++
++
++class Completion(BaseModel):
++    """One finished generation, with what it cost and how long it took."""
++
++    text: str
++    reasoning_text: str = ""
++    model: str
++    # "stop", "length" (the token cap), or whatever the backend reported.
++    finish_reason: str | None = None
++    prompt_tokens: int | None = None
++    completion_tokens: int | None = None
++    # Thinking tokens, counted separately. None when the backend gives no
++    # count and none could be derived.
++    reasoning_tokens: int | None = None
++    # Seconds from sending the request to the first streamed token of any kind
++    # (thinking included), and to the first token of the answer itself.
++    ttft_s: float | None = None
++    first_answer_token_s: float | None = None
++    total_s: float
++    attempts: int = 1
++    # The request body exactly as sent. Bodies never carry credentials; those
++    # travel in headers, which are not recorded.
++    request: dict[str, Any] = Field(default_factory=dict)
++    usage: dict[str, Any] = Field(default_factory=dict)
++    # Backend-specific extras: llama-server `timings`, OpenRouter `cost`.
++    extra: dict[str, Any] = Field(default_factory=dict)
++
++
+ class Provider(ABC):
+     """Every model capability the product needs, and nothing else."""
+ 
+     name: str = "provider"
+ 
++    def complete(
++        self,
++        messages: Sequence[Message],
++        *,
++        params: GenerationParams,
++        model: str | None = None,
++    ) -> Completion:
++        """One measured generation with explicit settings and telemetry.
++
++        For evaluation, not the chat path. Unlike `generate()`, it never walks
++        a fallback chain: a measurement must come from the model it is
++        labelled with, or fail visibly. `model` None means the configured
++        generation model.
++        """
++        raise ProviderUnsupported(f"{self.name} does not support complete()")
++
+     @abstractmethod
+     def embed(self, texts: Sequence[str]) -> list[Vector]:
+         """Embed texts for the dense arm. Order of results matches input."""
+diff --git a/backend/app/providers/factory.py b/backend/app/providers/factory.py
+new file mode 100644
+index 0000000..5917740
+--- /dev/null
++++ b/backend/app/providers/factory.py
+@@ -0,0 +1,36 @@
++"""Build the provider the configuration asks for.
++
++One place decides which backend answers questions, so the API and the tools
++cannot disagree about it. Ingestion tools that need vision keep constructing
++OpenRouterProvider directly: page reads never move to a local text model.
++"""
++
++from __future__ import annotations
++
++from app.config import Settings
++from app.providers.base import Provider
++
++
++def build_provider(settings: Settings) -> Provider:
++    from app.providers.openrouter import OpenRouterProvider
++
++    if settings.llm_provider == "terminus":
++        from app.providers.terminus import TerminusProvider
++
++        return TerminusProvider(settings, delegate=OpenRouterProvider(settings))
++    if settings.terminus_variant_urls:
++        from app.providers.routing import RoutingProvider
++
++        return RoutingProvider(settings, remote=OpenRouterProvider(settings))
++    return OpenRouterProvider(settings)
++
++
++def generation_backend(settings: Settings) -> str | None:
++    """What answers questions, for /health and logs. Never a path or a key.
++
++    For OpenRouter this is the configured model id (None when unset), exactly
++    what /health reported before the terminus backend existed.
++    """
++    if settings.llm_provider == "terminus":
++        return f"terminus:{settings.terminus_model_label or 'unlabelled'}"
++    return settings.generation_model or None
+diff --git a/backend/app/providers/openai_compat.py b/backend/app/providers/openai_compat.py
+new file mode 100644
+index 0000000..c806122
+--- /dev/null
++++ b/backend/app/providers/openai_compat.py
+@@ -0,0 +1,185 @@
++"""Streaming chat completions over the OpenAI wire format.
++
++OpenRouter and llama-server both speak it, so `complete()` on either backend
++measures the same things the same way: one parser, one clock, one definition
++of "first token". If the two backends were measured by different code, a
++latency gap between them could be an artefact of the measuring.
++
++Thinking arrives in a different delta field per backend: llama-server with
++`--reasoning-format deepseek` sends `reasoning_content`, OpenRouter sends
++`reasoning`. Both are collected into `reasoning_text` and never into the
++answer.
++"""
++
++from __future__ import annotations
++
++import json
++import time
++from collections.abc import Callable, Iterator
++from typing import Any
++
++import httpx
++
++from app.providers.base import Completion, ProviderError
++
++RETRYABLE_STATUS = frozenset({408, 429, 500, 502, 503, 504})
++
++
++def retry_after_seconds(response: httpx.Response) -> float | None:
++    raw = response.headers.get("retry-after")
++    if not raw:
++        return None
++    try:
++        return max(0.0, float(raw))
++    except ValueError:
++        return None
++
++
++def iter_sse_chunks(
++    client: httpx.Client, path: str, body: dict[str, Any], *, label: str
++) -> Iterator[dict[str, Any]]:
++    """Yield each parsed JSON chunk of one streaming request.
++
++    Raises ProviderError for an HTTP error status, a transport failure, or an
++    error object inside the stream. Retryability follows the status code;
++    a transport failure is always retryable.
++    """
++    try:
++        with client.stream("POST", path, json=body) as response:
++            if response.status_code >= 400:
++                response.read()
++                raise ProviderError(
++                    f"{label} {response.status_code}: {response.text[:400]}",
++                    status=response.status_code,
++                    retryable=response.status_code in RETRYABLE_STATUS,
++                    retry_after=retry_after_seconds(response),
++                )
++            for line in response.iter_lines():
++                if not line or not line.startswith("data:"):
++                    continue
++                payload = line[len("data:") :].strip()
++                if payload == "[DONE]":
++                    return
++                try:
++                    chunk = json.loads(payload)
++                except json.JSONDecodeError:
++                    continue
++                if isinstance(chunk, dict) and chunk.get("error"):
++                    raise ProviderError(f"{label} stream error: {chunk['error']}")
++                yield chunk
++    except httpx.RequestError as exc:
++        raise ProviderError(f"{label} stream failed: {exc}", retryable=True) from exc
++
++
++def delta_parts(chunk: dict[str, Any]) -> tuple[str, str]:
++    """(answer text, thinking text) carried by one chunk."""
++    choices = chunk.get("choices") or [{}]
++    delta = choices[0].get("delta") or {}
++    content = delta.get("content") or ""
++    reasoning = delta.get("reasoning_content") or delta.get("reasoning") or ""
++    return content, reasoning
++
++
++class CompletionAccumulator:
++    """Folds a stream of chunks into one Completion, timing as it goes."""
++
++    def __init__(self, *, started: float, clock: Callable[[], float] = time.perf_counter):
++        self.started = started
++        self.clock = clock
++        self.text: list[str] = []
++        self.reasoning: list[str] = []
++        self.model = ""
++        self.finish_reason: str | None = None
++        self.usage: dict[str, Any] = {}
++        self.timings: dict[str, Any] = {}
++        self.ttft_s: float | None = None
++        self.first_answer_token_s: float | None = None
++
++    def feed(self, chunk: dict[str, Any]) -> None:
++        now = self.clock() - self.started
++        self.model = chunk.get("model") or self.model
++        content, reasoning = delta_parts(chunk)
++        if (content or reasoning) and self.ttft_s is None:
++            self.ttft_s = now
++        if content and self.first_answer_token_s is None:
++            self.first_answer_token_s = now
++        if content:
++            self.text.append(content)
++        if reasoning:
++            self.reasoning.append(reasoning)
++        choices = chunk.get("choices") or []
++        if choices and choices[0].get("finish_reason"):
++            self.finish_reason = choices[0]["finish_reason"]
++        if chunk.get("usage"):
++            self.usage = chunk["usage"]
++        if chunk.get("timings"):
++            self.timings = chunk["timings"]
++
++    def build(
++        self,
++        *,
++        request: dict[str, Any],
++        fallback_model: str,
++        attempts: int,
++        reasoning_tokens: int | None = None,
++        extra: dict[str, Any] | None = None,
++    ) -> Completion:
++        usage = self.usage
++        details = usage.get("completion_tokens_details") or {}
++        counted = details.get("reasoning_tokens")
++        merged_extra = dict(extra or {})
++        if self.timings:
++            merged_extra["timings"] = self.timings
++        if "cost" in usage:
++            merged_extra["cost_usd"] = usage["cost"]
++        return Completion(
++            text="".join(self.text),
++            reasoning_text="".join(self.reasoning),
++            model=self.model or fallback_model,
++            finish_reason=self.finish_reason,
++            prompt_tokens=usage.get("prompt_tokens"),
++            completion_tokens=usage.get("completion_tokens"),
++            reasoning_tokens=counted if counted is not None else reasoning_tokens,
++            ttft_s=self.ttft_s,
++            first_answer_token_s=self.first_answer_token_s,
++            total_s=self.clock() - self.started,
++            attempts=attempts,
++            request=request,
++            usage=usage,
++            extra=merged_extra,
++        )
++
++
++def stream_completion(
++    client: httpx.Client,
++    path: str,
++    body: dict[str, Any],
++    *,
++    label: str,
++    attempts: int,
++    sleep: Callable[[float], None] | None = None,
++    base_delay: float = 2.0,
++    max_delay: float = 30.0,
++    clock: Callable[[], float] | None = None,
++) -> tuple[CompletionAccumulator, int]:
++    """Run one measured request, retrying transient failures from scratch.
++
++    A retry restarts the clock: the recorded latency is that of the attempt
++    that succeeded, and the attempt count is recorded beside it so a slow
++    result after retries is never mistaken for a slow model.
++    """
++    clock = clock or time.perf_counter
++    delay = base_delay
++    attempts = max(1, attempts)
++    for attempt in range(1, attempts + 1):
++        acc = CompletionAccumulator(started=clock(), clock=clock)
++        try:
++            for chunk in iter_sse_chunks(client, path, body, label=label):
++                acc.feed(chunk)
++            return acc, attempt
++        except ProviderError as exc:
++            if not exc.retryable or attempt == attempts:
++                raise
++            (sleep or time.sleep)(min(exc.retry_after or delay, max_delay))
++            delay *= 2
++    raise ProviderError(f"{label}: exhausted {attempts} attempts")  # pragma: no cover
+diff --git a/backend/app/providers/openrouter.py b/backend/app/providers/openrouter.py
+index e051450..f019b29 100644
+--- a/backend/app/providers/openrouter.py
++++ b/backend/app/providers/openrouter.py
+@@ -24,12 +24,15 @@ from pydantic import BaseModel, ValidationError
+ 
+ from app.config import Settings, get_settings
+ from app.providers.base import (
++    Completion,
++    GenerationParams,
+     Message,
+     Provider,
+     ProviderError,
+     ProviderUnsupported,
+     Vector,
+ )
++from app.providers.openai_compat import stream_completion
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -341,6 +344,56 @@ class OpenRouterProvider(Provider):
+         except httpx.RequestError as exc:
+             raise ProviderError(f"stream failed: {exc}", retryable=True) from exc
+ 
++    # ── measured generation (evaluation) ────────────────────────────────────
++
++    def complete(
++        self,
++        messages: Sequence[Message],
++        *,
++        params: GenerationParams,
++        model: str | None = None,
++    ) -> Completion:
++        """One streamed call to ONE model, with explicit settings and timing.
++
++        No fallback chain, on purpose: an evaluation number labelled with a
++        model must come from that model. The body still goes through
++        `_payload`, so data_collection deny holds here too.
++        """
++        model_id = model or self.settings.require("generation_model")
++        fields: dict[str, Any] = {
++            "model": model_id,
++            "messages": [m.model_dump() for m in messages],
++            "stream": True,
++            # Ask OpenRouter to report tokens and the billed cost in the stream.
++            "usage": {"include": True},
++        }
++        optional = {
++            "temperature": params.temperature,
++            "top_p": params.top_p,
++            "top_k": params.top_k,
++            "repetition_penalty": params.repeat_penalty,
++            "max_tokens": params.max_tokens,
++            "seed": params.seed,
++        }
++        fields.update({k: v for k, v in optional.items() if v is not None})
++        if params.reasoning == "off":
++            fields["reasoning"] = {"enabled": False}
++        elif params.reasoning == "on":
++            reasoning: dict[str, Any] = {"enabled": True}
++            if params.reasoning_effort:
++                reasoning["effort"] = params.reasoning_effort
++            fields["reasoning"] = reasoning
++
++        body = self._payload(**fields)
++        acc, attempts = stream_completion(
++            self.client,
++            "/chat/completions",
++            body,
++            label="OpenRouter",
++            attempts=self.settings.provider_max_retries,
++        )
++        return acc.build(request=body, fallback_model=model_id, attempts=attempts)
++
+     # ── vision ──────────────────────────────────────────────────────────────
+ 
+     def read_page_image(self, png_bytes: bytes, *, lang_hint: str = "auto") -> str:
+diff --git a/backend/app/providers/routing.py b/backend/app/providers/routing.py
+new file mode 100644
+index 0000000..4fc8f31
+--- /dev/null
++++ b/backend/app/providers/routing.py
+@@ -0,0 +1,119 @@
++"""Route answer generation to a local Terminus server when the picker asks for one.
++
++Eval-only (branch eval/terminus1): lets the model picker offer local
++pre-release models next to the OpenRouter ones. A picker choice whose id is
++`terminus:<variant>` (e.g. `terminus:q8`) is answered by the llama-server at
++`terminus_variant_urls[<variant>]`. Every other model id, and every
++non-generation call (embeddings, vision, extraction), goes to OpenRouter
++exactly as before.
++
++If the local server fails before it has produced any text, the answer falls
++back to the OpenRouter models later in the chain, so a stopped server degrades
++to the default model instead of an error. The fallback is logged.
++"""
++
++from __future__ import annotations
++
++import logging
++from collections.abc import Iterator, Sequence
++from typing import TypeVar
++
++from pydantic import BaseModel
++
++from app.config import Settings
++from app.providers.base import (
++    Completion,
++    GenerationParams,
++    Message,
++    Provider,
++    ProviderError,
++    Vector,
++)
++
++log = logging.getLogger(__name__)
++
++T = TypeVar("T", bound=BaseModel)
++
++PREFIX = "terminus:"
++
++
++def is_local(model_id: str) -> bool:
++    return model_id.startswith(PREFIX)
++
++
++class RoutingProvider(Provider):
++    name = "routing"
++
++    def __init__(self, settings: Settings, *, remote: Provider) -> None:
++        self.settings = settings
++        self.remote = remote
++        self._local: dict[str, Provider] = {}
++
++    def local(self, variant: str) -> Provider:
++        if variant not in self._local:
++            url = self.settings.terminus_variant_urls.get(variant)
++            if not url:
++                raise ProviderError(f"no terminus_variant_urls entry for {variant!r}")
++            from app.providers.terminus import TerminusProvider
++
++            scoped = self.settings.model_copy(
++                update={
++                    "terminus_base_url": url,
++                    "terminus_model_label": f"terminus1-{variant}",
++                }
++            )
++            self._local[variant] = TerminusProvider(scoped, delegate=self.remote)
++        return self._local[variant]
++
++    # ── generation: the only routed call ─────────────────────────────────────
++
++    def generate(
++        self,
++        messages: Sequence[Message],
++        *,
++        stream: bool = False,
++        models: Sequence[str] | None = None,
++    ) -> Iterator[str]:
++        if not models or not is_local(models[0]):
++            yield from self.remote.generate(messages, stream=stream, models=models)
++            return
++        variant = models[0].removeprefix(PREFIX)
++        rest = [m for m in models[1:] if not is_local(m)]
++        produced = False
++        try:
++            for chunk in self.local(variant).generate(messages, stream=stream):
++                produced = True
++                yield chunk
++        except ProviderError as exc:
++            if produced or not rest:
++                raise
++            log.warning(
++                "terminus %s failed before any text (%s); falling back to %s", variant, exc, rest[0]
++            )
++            yield from self.remote.generate(messages, stream=stream, models=rest)
++
++    # ── everything else stays on OpenRouter ──────────────────────────────────
++
++    def embed(self, texts: Sequence[str]) -> list[Vector]:
++        return self.remote.embed(texts)
++
++    def rerank(self, query: str, docs: Sequence[str]) -> list[float]:
++        return self.remote.rerank(query, docs)
++
++    def read_page_image(self, png_bytes: bytes, *, lang_hint: str = "auto") -> str:
++        return self.remote.read_page_image(png_bytes, lang_hint=lang_hint)
++
++    def extract_structured(self, png_bytes: bytes, schema: type[T], *, prompt: str) -> T:
++        return self.remote.extract_structured(png_bytes, schema, prompt=prompt)
++
++    def complete(self, messages: Sequence[Message], params: GenerationParams) -> Completion:
++        return self.remote.complete(messages, params)
++
++    def close(self) -> None:
++        for p in self._local.values():
++            close = getattr(p, "close", None)
++            if close:
++                close()
++        close = getattr(self.remote, "close", None)
++        if close:
++            close()
+diff --git a/backend/app/providers/terminus.py b/backend/app/providers/terminus.py
+new file mode 100644
+index 0000000..a6875f0
+--- /dev/null
++++ b/backend/app/providers/terminus.py
+@@ -0,0 +1,284 @@
++"""Terminus provider: answer generation on a local llama-server.
++
++Selected with BULLETIN_LLM_PROVIDER=terminus. The server is started outside
++the backend (eval/terminus1/scripts/serve.sh in WSL2) and speaks the OpenAI
++chat-completions API at `terminus_base_url`.
++
++Only GENERATION moves. Everything else is delegated to the OpenRouter
++provider, unchanged:
++
++* embeddings — the index was built with bge-m3; a different embedder would
++  need a migration and a full re-index (CLAUDE.md), and Terminus has none;
++* page reads and attachment extraction — Terminus has no vision input.
++
++So with this provider a student's question and its retrieved context go to a
++process on this machine, while the query embedding still goes to OpenRouter
++with data_collection deny (applied by the delegate, as always).
++
++Thinking is configured when the server is launched (serve.sh --mode), not per
++request. `--reasoning-format deepseek` makes the server return thinking in
++`reasoning_content`, which this provider never lets into the answer text.
++"""
++
++from __future__ import annotations
++
++import logging
++import time
++from collections.abc import Iterator, Sequence
++from typing import Any, TypeVar
++
++import httpx
++from pydantic import BaseModel
++
++from app.config import Settings, get_settings
++from app.providers.base import (
++    Completion,
++    GenerationParams,
++    Message,
++    Provider,
++    ProviderError,
++    ProviderUnsupported,
++    Vector,
++)
++from app.providers.openai_compat import (
++    RETRYABLE_STATUS,
++    delta_parts,
++    iter_sse_chunks,
++    retry_after_seconds,
++    stream_completion,
++)
++
++logger = logging.getLogger(__name__)
++
++T = TypeVar("T", bound=BaseModel)
++
++LABEL = "Terminus"
++RETRY_BASE_SECONDS = 1.0
++RETRY_MAX_SECONDS = 10.0
++
++
++class TerminusProvider(Provider):
++    name = "terminus"
++
++    def __init__(
++        self,
++        settings: Settings | None = None,
++        *,
++        delegate: Provider | None = None,
++        client: httpx.Client | None = None,
++    ):
++        self.settings = settings or get_settings()
++        self._delegate = delegate
++        self._client = client
++        self._owns_client = client is None
++        self._warned_about_models = False
++
++    # ── transport ───────────────────────────────────────────────────────────
++
++    @property
++    def client(self) -> httpx.Client:
++        if self._client is None:
++            self._client = httpx.Client(
++                base_url=self.settings.terminus_base_url.rstrip("/"),
++                timeout=httpx.Timeout(
++                    connect=5.0,
++                    read=self.settings.terminus_timeout_s,
++                    write=30.0,
++                    pool=10.0,
++                ),
++                headers={"Content-Type": "application/json"},
++            )
++        return self._client
++
++    @property
++    def delegate(self) -> Provider:
++        if self._delegate is None:
++            from app.providers.openrouter import OpenRouterProvider
++
++            self._delegate = OpenRouterProvider(self.settings)
++        return self._delegate
++
++    @property
++    def model_label(self) -> str:
++        return self.settings.terminus_model_label or "terminus"
++
++    def close(self) -> None:
++        if self._client is not None and self._owns_client:
++            self._client.close()
++            self._client = None
++        close = getattr(self._delegate, "close", None)
++        if callable(close):
++            close()
++
++    def __enter__(self) -> TerminusProvider:
++        return self
++
++    def __exit__(self, *exc: object) -> None:
++        self.close()
++
++    def _body(self, messages: Sequence[Message], *, stream: bool) -> dict[str, Any]:
++        body: dict[str, Any] = {
++            "model": self.model_label,
++            "messages": [m.model_dump() for m in messages],
++            "stream": stream,
++        }
++        if stream:
++            body["stream_options"] = {"include_usage": True}
++        return body
++
++    def _ignore_models(self, models: Sequence[str] | None) -> None:
++        if models and not self._warned_about_models:
++            logger.info(
++                "terminus provider: ignoring model chain %s; one local model serves "
++                "every answer (%s)",
++                list(models),
++                self.model_label,
++            )
++            self._warned_about_models = True
++
++    # ── generation ──────────────────────────────────────────────────────────
++
++    def generate(
++        self,
++        messages: Sequence[Message],
++        *,
++        stream: bool = False,
++        models: Sequence[str] | None = None,
++    ) -> Iterator[str]:
++        self._ignore_models(models)
++        if not stream:
++            yield self._generate_once(messages)
++            return
++        yield from self._generate_stream(messages)
++
++    def _generate_once(self, messages: Sequence[Message]) -> str:
++        body = self._body(messages, stream=False)
++        attempts = max(1, self.settings.provider_max_retries)
++        delay = RETRY_BASE_SECONDS
++        for attempt in range(1, attempts + 1):
++            try:
++                response = self.client.post("/chat/completions", json=body)
++            except httpx.RequestError as exc:
++                error = ProviderError(f"{LABEL} request failed: {exc}", retryable=True)
++            else:
++                if response.status_code < 400:
++                    return _answer_text(response.json())
++                error = ProviderError(
++                    f"{LABEL} {response.status_code}: {response.text[:400]}",
++                    status=response.status_code,
++                    retryable=response.status_code in RETRYABLE_STATUS,
++                    retry_after=retry_after_seconds(response),
++                )
++            if not error.retryable or attempt == attempts:
++                raise error
++            time.sleep(min(error.retry_after or delay, RETRY_MAX_SECONDS))
++            delay *= 2
++        raise ProviderError(f"{LABEL}: exhausted {attempts} attempts")  # pragma: no cover
++
++    def _generate_stream(self, messages: Sequence[Message]) -> Iterator[str]:
++        """Yield answer deltas only; thinking never reaches the client.
++
++        Same rule as the OpenRouter path: retry a failed connection before
++        the first token, never after it, because a stream cannot be replayed
++        once the phone has shown part of an answer.
++        """
++        body = self._body(messages, stream=True)
++        attempts = max(1, self.settings.provider_max_retries)
++        delay = RETRY_BASE_SECONDS
++        for attempt in range(1, attempts + 1):
++            emitted = False
++            try:
++                for chunk in iter_sse_chunks(self.client, "/chat/completions", body, label=LABEL):
++                    content, _thinking = delta_parts(chunk)
++                    if content:
++                        emitted = True
++                        yield content
++                return
++            except ProviderError as exc:
++                if emitted or not exc.retryable or attempt == attempts:
++                    raise
++                logger.warning(
++                    "terminus stream failed, retrying (%d/%d): %s", attempt, attempts, exc
++                )
++                time.sleep(min(exc.retry_after or delay, RETRY_MAX_SECONDS))
++                delay *= 2
++
++    def complete(
++        self,
++        messages: Sequence[Message],
++        *,
++        params: GenerationParams,
++        model: str | None = None,
++    ) -> Completion:
++        """One measured call. `params.reasoning` is recorded, not switched:
++        the server's launch mode decides it (see the module docstring)."""
++        body = self._body(messages, stream=True)
++        if model:
++            body["model"] = model
++        optional = {
++            "temperature": params.temperature,
++            "top_p": params.top_p,
++            "top_k": params.top_k,
++            "repeat_penalty": params.repeat_penalty,
++            "max_tokens": params.max_tokens,
++            "seed": params.seed,
++        }
++        body.update({k: v for k, v in optional.items() if v is not None})
++
++        acc, attempts = stream_completion(
++            self.client,
++            "/chat/completions",
++            body,
++            label=LABEL,
++            attempts=self.settings.provider_max_retries,
++            base_delay=RETRY_BASE_SECONDS,
++            max_delay=RETRY_MAX_SECONDS,
++        )
++        thinking = "".join(acc.reasoning)
++        return acc.build(
++            request=body,
++            fallback_model=body["model"],
++            attempts=attempts,
++            # llama-server folds thinking into completion_tokens with no
++            # breakdown, so count it with the model's own tokenizer.
++            reasoning_tokens=self.count_tokens(thinking) if thinking else 0,
++            extra={
++                "gguf_sha256": self.settings.terminus_gguf_sha256 or None,
++                "reasoning_requested": params.reasoning,
++            },
++        )
++
++    def count_tokens(self, text: str) -> int | None:
++        """Token count by the served model's tokenizer (llama-server /tokenize)."""
++        root = self.settings.terminus_base_url.rstrip("/").removesuffix("/v1")
++        try:
++            response = self.client.post(f"{root}/tokenize", json={"content": text})
++            response.raise_for_status()
++            return len(response.json().get("tokens", []))
++        except (httpx.HTTPError, ValueError) as exc:
++            logger.warning("terminus /tokenize failed; reasoning tokens unknown: %s", exc)
++            return None
++
++    # ── everything that is not generation ───────────────────────────────────
++
++    def embed(self, texts: Sequence[str]) -> list[Vector]:
++        return self.delegate.embed(texts)
++
++    def rerank(self, query: str, docs: Sequence[str]) -> list[float]:
++        raise ProviderUnsupported(
++            "The terminus provider does not rerank; PRD 6 allows skipping reranking."
++        )
++
++    def read_page_image(self, png_bytes: bytes, *, lang_hint: str = "auto") -> str:
++        return self.delegate.read_page_image(png_bytes, lang_hint=lang_hint)
++
++    def extract_structured(self, png_bytes: bytes, schema: type[T], *, prompt: str) -> T:
++        return self.delegate.extract_structured(png_bytes, schema, prompt=prompt)
++
++
++def _answer_text(data: dict[str, Any]) -> str:
++    try:
++        content = data["choices"][0]["message"].get("content")
++    except (KeyError, IndexError, TypeError, AttributeError) as exc:
++        raise ProviderError(f"unexpected {LABEL} response shape: {exc}") from exc
++    return content or ""
+diff --git a/backend/tests/test_providers.py b/backend/tests/test_providers.py
+index 43a3188..c13fbb8 100644
+--- a/backend/tests/test_providers.py
++++ b/backend/tests/test_providers.py
+@@ -428,3 +428,112 @@ def test_every_model_in_the_chain_still_denies_data_collection() -> None:
+     list(provider.generate([Message(role="user", content="hi")]))
+ 
+     assert all(b["provider"]["data_collection"] == "deny" for b in cap.bodies)
++
++
++# ── measured calls for evaluation: complete() ──────────────────────────────
++
++
++def _complete_stream() -> str:
++    chunks = [
++        {"model": "qwen/qwen3.7-flash", "choices": [{"delta": {"reasoning": "thinking "}}]},
++        {"model": "qwen/qwen3.7-flash", "choices": [{"delta": {"content": "Answer [1]"}}]},
++        {
++            "model": "qwen/qwen3.7-flash",
++            "choices": [{"delta": {}, "finish_reason": "stop"}],
++            "usage": {
++                "prompt_tokens": 100,
++                "completion_tokens": 20,
++                "completion_tokens_details": {"reasoning_tokens": 8},
++                "cost": 0.0000056,
++            },
++        },
++    ]
++    return "\n".join(f"data: {json.dumps(c)}" for c in chunks) + "\ndata: [DONE]\n"
++
++
++def _complete_capture(settings: Settings, bodies: list[dict]) -> httpx.Client:
++    def handler(request: httpx.Request) -> httpx.Response:
++        bodies.append(json.loads(request.content))
++        return httpx.Response(200, text=_complete_stream())
++
++    return httpx.Client(
++        transport=httpx.MockTransport(handler), base_url=settings.openrouter_base_url
++    )
++
++
++def test_complete_keeps_data_collection_deny_and_the_requested_model() -> None:
++    from app.providers.base import GenerationParams
++
++    settings = make_settings(generation_model_fallbacks="other/model")
++    bodies: list[dict] = []
++    provider = OpenRouterProvider(settings, client=_complete_capture(settings, bodies))
++    provider.complete(
++        [Message(role="user", content="hi")],
++        params=GenerationParams(temperature=0.0),
++        model="qwen/qwen3.7-flash",
++    )
++    assert len(bodies) == 1, "a measured call must never walk the fallback chain"
++    assert bodies[0]["provider"]["data_collection"] == "deny"
++    assert bodies[0]["model"] == "qwen/qwen3.7-flash"
++    assert bodies[0]["usage"] == {"include": True}
++
++
++@pytest.mark.parametrize(
++    ("reasoning", "effort", "expected"),
++    [
++        ("off", None, {"enabled": False}),
++        ("on", "high", {"enabled": True, "effort": "high"}),
++        (None, None, None),
++    ],
++)
++def test_complete_sends_the_thinking_switch(reasoning, effort, expected) -> None:
++    from app.providers.base import GenerationParams
++
++    settings = make_settings()
++    bodies: list[dict] = []
++    provider = OpenRouterProvider(settings, client=_complete_capture(settings, bodies))
++    provider.complete(
++        [Message(role="user", content="hi")],
++        params=GenerationParams(reasoning=reasoning, reasoning_effort=effort),
++    )
++    assert bodies[0].get("reasoning") == expected
++
++
++def test_complete_maps_settings_and_reports_tokens_cost_and_thinking() -> None:
++    from app.providers.base import GenerationParams
++
++    settings = make_settings()
++    bodies: list[dict] = []
++    provider = OpenRouterProvider(settings, client=_complete_capture(settings, bodies))
++    result = provider.complete(
++        [Message(role="user", content="hi")],
++        params=GenerationParams(
++            temperature=0.3, top_p=0.95, top_k=0, repeat_penalty=1.05, max_tokens=512, seed=1
++        ),
++    )
++    body = bodies[0]
++    assert body["temperature"] == 0.3 and body["top_p"] == 0.95 and body["top_k"] == 0
++    assert body["repetition_penalty"] == 1.05  # OpenRouter's name for it
++    assert body["max_tokens"] == 512 and body["seed"] == 1
++    assert body["model"] == "test/gen"  # the configured model when none is given
++
++    assert result.text == "Answer [1]"
++    assert result.reasoning_text == "thinking "
++    assert result.reasoning_tokens == 8
++    assert result.prompt_tokens == 100 and result.completion_tokens == 20
++    assert result.extra["cost_usd"] == 0.0000056
++    assert result.finish_reason == "stop"
++    assert "Authorization" not in json.dumps(result.request)
++    assert FAKE_KEY not in json.dumps(result.model_dump())
++
++
++def test_complete_retries_a_rate_limit_and_counts_attempts(monkeypatch) -> None:
++    from app.providers.base import GenerationParams
++
++    monkeypatch.setattr("app.providers.openai_compat.time.sleep", lambda s: None)
++    settings = make_settings()
++    cap = StreamCapture((429, "rate limited"), (200, _complete_stream()))
++    provider = OpenRouterProvider(settings, client=cap.client(settings))
++    result = provider.complete([Message(role="user", content="hi")], params=GenerationParams())
++    assert result.text == "Answer [1]"
++    assert result.attempts == 2
+diff --git a/backend/tests/test_routing_provider.py b/backend/tests/test_routing_provider.py
+new file mode 100644
+index 0000000..c333070
+--- /dev/null
++++ b/backend/tests/test_routing_provider.py
+@@ -0,0 +1,76 @@
++"""The picker can route one answer to a local Terminus server (eval branch)."""
++
++from __future__ import annotations
++
++from collections.abc import Iterator, Sequence
++
++import pytest
++
++from app.config import Settings
++from app.providers.base import Message, Provider, ProviderError
++from app.providers.factory import build_provider
++from app.providers.routing import RoutingProvider
++
++
++class _Fake(Provider):
++    name = "fake"
++
++    def __init__(self, text: str = "", fail: bool = False) -> None:
++        self.text, self.fail, self.calls = text, fail, []
++
++    def generate(self, messages, *, stream=False, models=None) -> Iterator[str]:
++        self.calls.append(list(models) if models else None)
++        if self.fail:
++            raise ProviderError("down", retryable=True)
++        yield self.text
++
++    def embed(self, texts: Sequence[str]):
++        return [[0.0] for _ in texts]
++
++    def rerank(self, query, docs):
++        return [0.0 for _ in docs]
++
++    def read_page_image(self, png_bytes, *, lang_hint="auto"):
++        return ""
++
++    def extract_structured(self, png_bytes, schema, *, prompt):
++        raise NotImplementedError
++
++
++MSG = [Message(role="user", content="q")]
++
++
++def _router(local: _Fake) -> tuple[RoutingProvider, _Fake]:
++    remote = _Fake("remote answer")
++    r = RoutingProvider(Settings(terminus_variant_urls={"q8": "http://x/v1"}), remote=remote)
++    r._local["q8"] = local
++    return r, remote
++
++
++def test_local_choice_goes_to_terminus_and_others_to_openrouter():
++    r, remote = _router(_Fake("local answer"))
++    assert "".join(r.generate(MSG, models=["terminus:q8", "google/gemma"])) == "local answer"
++    assert remote.calls == []
++    assert "".join(r.generate(MSG, models=["qwen/qwen3.7-flash"])) == "remote answer"
++    assert remote.calls == [["qwen/qwen3.7-flash"]]
++
++
++def test_local_failure_before_text_falls_back_to_the_rest_of_the_chain():
++    r, remote = _router(_Fake(fail=True))
++    out = "".join(r.generate(MSG, models=["terminus:q8", "terminus:q4", "google/gemma"]))
++    assert out == "remote answer"
++    assert remote.calls == [["google/gemma"]]  # other local ids are not sent to OpenRouter
++
++
++def test_local_failure_with_no_remote_fallback_raises():
++    r, _ = _router(_Fake(fail=True))
++    with pytest.raises(ProviderError):
++        "".join(r.generate(MSG, models=["terminus:q8"]))
++
++
++def test_factory_routes_only_when_variants_are_configured():
++    assert build_provider(Settings(_env_file=None, llm_provider="openrouter")).name == "openrouter"
++    assert (
++        build_provider(Settings(_env_file=None, terminus_variant_urls={"q8": "http://x/v1"})).name
++        == "routing"
++    )
+diff --git a/backend/tests/test_terminus_provider.py b/backend/tests/test_terminus_provider.py
+new file mode 100644
+index 0000000..ea4b276
+--- /dev/null
++++ b/backend/tests/test_terminus_provider.py
+@@ -0,0 +1,351 @@
++"""Terminus provider: generation on a local llama-server, everything else delegated.
++
++What must never break, and would break silently:
++
++* thinking (`reasoning_content`) leaking into the answer a student reads;
++* embeddings moving off the bge-m3 index's embedder (a wrong-space query
++  vector retrieves garbage with no error anywhere);
++* the default backend changing because the new one exists;
++* a measured call (`complete`) quietly using a different model or dropping
++  the settings it was asked to send.
++"""
++
++from __future__ import annotations
++
++import json
++import os
++
++import httpx
++import pytest
++from pydantic import BaseModel
++
++from app.config import Settings
++from app.providers.base import (
++    GenerationParams,
++    Message,
++    Provider,
++    ProviderError,
++    ProviderUnsupported,
++)
++from app.providers.factory import build_provider, generation_backend
++from app.providers.openrouter import OpenRouterProvider
++from app.providers.terminus import TerminusProvider
++
++BASE = "http://terminus.test/v1"
++
++
++def make_settings(**overrides) -> Settings:
++    base = {
++        "openrouter_api_key": "sk-or-v1-fake-key-for-tests-only",
++        "generation_model": "test/gen",
++        "embedding_model": "test/embed",
++        "embedding_dim": 4,
++        "llm_provider": "terminus",
++        "terminus_base_url": BASE,
++        "terminus_model_label": "terminus1-q8",
++        "terminus_gguf_sha256": "ab" * 32,
++        "provider_max_retries": 3,
++    }
++    base.update(overrides)
++    return Settings(_env_file=None, **base)
++
++
++def sse_body(*chunks: dict) -> bytes:
++    lines = [f"data: {json.dumps(c)}" for c in chunks] + ["data: [DONE]", ""]
++    return "\n".join(lines).encode()
++
++
++def chunk(content: str = "", reasoning: str = "", finish: str | None = None, **extra) -> dict:
++    delta: dict = {}
++    if content:
++        delta["content"] = content
++    if reasoning:
++        delta["reasoning_content"] = reasoning
++    data = {"model": "terminus1-q8", "choices": [{"delta": delta, "finish_reason": finish}]}
++    data.update(extra)
++    return data
++
++
++class FakeServer:
++    """A scripted llama-server: records request bodies, replays responses."""
++
++    def __init__(self, responses: list[httpx.Response | Exception]):
++        self.responses = list(responses)
++        self.requests: list[tuple[str, dict]] = []
++
++    def handler(self, request: httpx.Request) -> httpx.Response:
++        body = json.loads(request.content) if request.content else {}
++        self.requests.append((request.url.path, body))
++        if request.url.path.endswith("/tokenize"):
++            words = body.get("content", "").split()
++            return httpx.Response(200, json={"tokens": list(range(len(words)))})
++        item = self.responses.pop(0)
++        if isinstance(item, Exception):
++            raise item
++        return item
++
++    def client(self) -> httpx.Client:
++        return httpx.Client(transport=httpx.MockTransport(self.handler), base_url=BASE)
++
++    @property
++    def chat_bodies(self) -> list[dict]:
++        return [b for path, b in self.requests if path.endswith("/chat/completions")]
++
++
++class RecordingDelegate(Provider):
++    name = "delegate"
++
++    def __init__(self):
++        self.calls: list[str] = []
++
++    def embed(self, texts):
++        self.calls.append("embed")
++        return [[0.0] * 4 for _ in texts]
++
++    def rerank(self, query, docs):  # pragma: no cover - never reached
++        raise AssertionError("rerank must not be delegated")
++
++    def generate(self, messages, *, stream=False, models=None):  # pragma: no cover
++        raise AssertionError("generation must not be delegated")
++
++    def read_page_image(self, png_bytes, *, lang_hint="auto"):
++        self.calls.append("read_page_image")
++        return "page"
++
++    def extract_structured(self, png_bytes, schema, *, prompt):
++        self.calls.append("extract_structured")
++        return schema()
++
++
++def provider_with(server: FakeServer, **overrides) -> TerminusProvider:
++    return TerminusProvider(
++        make_settings(**overrides), delegate=RecordingDelegate(), client=server.client()
++    )
++
++
++MESSAGES = [Message(role="system", content="sys"), Message(role="user", content="When?")]
++
++
++# ── the answer a student reads ──────────────────────────────────────────────
++
++
++def test_streamed_answer_never_contains_thinking() -> None:
++    server = FakeServer(
++        [
++            httpx.Response(
++                200,
++                content=sse_body(
++                    chunk(reasoning="Let me think about the date. "),
++                    chunk(content="5 September"),
++                    chunk(content=" 2026 [1]", finish="stop"),
++                ),
++            )
++        ]
++    )
++    out = "".join(provider_with(server).generate(MESSAGES, stream=True))
++    assert out == "5 September 2026 [1]"
++    assert "think" not in out
++
++
++def test_non_streaming_answer_uses_content_only() -> None:
++    server = FakeServer(
++        [
++            httpx.Response(
++                200,
++                json={
++                    "choices": [
++                        {"message": {"content": "Answer [1]", "reasoning_content": "hidden"}}
++                    ]
++                },
++            )
++        ]
++    )
++    assert list(provider_with(server).generate(MESSAGES)) == ["Answer [1]"]
++
++
++def test_generate_sends_messages_and_the_served_alias() -> None:
++    server = FakeServer([httpx.Response(200, content=sse_body(chunk(content="ok", finish="stop")))])
++    list(provider_with(server).generate(MESSAGES, stream=True, models=["qwen/x", "google/y"]))
++    body = server.chat_bodies[0]
++    assert body["model"] == "terminus1-q8"
++    assert body["messages"] == [m.model_dump() for m in MESSAGES]
++    assert body["stream"] is True
++
++
++def test_a_refused_connection_is_retried_before_the_first_token(monkeypatch) -> None:
++    monkeypatch.setattr("app.providers.terminus.time.sleep", lambda s: None)
++    server = FakeServer(
++        [
++            httpx.ConnectError("server still loading"),
++            httpx.Response(200, content=sse_body(chunk(content="ok", finish="stop"))),
++        ]
++    )
++    assert "".join(provider_with(server).generate(MESSAGES, stream=True)) == "ok"
++
++
++def test_retries_stop_at_the_configured_attempts(monkeypatch) -> None:
++    monkeypatch.setattr("app.providers.terminus.time.sleep", lambda s: None)
++    server = FakeServer([httpx.ConnectError("down")] * 3)
++    with pytest.raises(ProviderError) as info:
++        list(provider_with(server, provider_max_retries=3).generate(MESSAGES, stream=True))
++    assert info.value.retryable
++    assert len(server.chat_bodies) == 3
++
++
++def test_a_client_error_is_not_retried(monkeypatch) -> None:
++    monkeypatch.setattr("app.providers.terminus.time.sleep", lambda s: None)
++    server = FakeServer([httpx.Response(400, json={"error": "context too long"})])
++    with pytest.raises(ProviderError) as info:
++        list(provider_with(server).generate(MESSAGES, stream=True))
++    assert info.value.status == 400
++    assert not info.value.retryable
++    assert len(server.chat_bodies) == 1
++
++
++# ── what does NOT move to the local model ───────────────────────────────────
++
++
++def test_embeddings_and_vision_are_delegated() -> None:
++    delegate = RecordingDelegate()
++    provider = TerminusProvider(make_settings(), delegate=delegate, client=FakeServer([]).client())
++
++    class Schema(BaseModel):
++        pass
++
++    provider.embed(["q"])
++    provider.read_page_image(b"png")
++    provider.extract_structured(b"png", Schema, prompt="p")
++    assert delegate.calls == ["embed", "read_page_image", "extract_structured"]
++
++
++def test_rerank_is_unsupported() -> None:
++    provider = provider_with(FakeServer([]))
++    with pytest.raises(ProviderUnsupported):
++        provider.rerank("q", ["d"])
++
++
++# ── measured calls (evaluation) ─────────────────────────────────────────────
++
++
++def test_complete_sends_the_requested_settings_and_separates_thinking() -> None:
++    server = FakeServer(
++        [
++            httpx.Response(
++                200,
++                content=sse_body(
++                    chunk(reasoning="two plus two "),
++                    chunk(reasoning="is four"),
++                    chunk(content="4", finish="stop"),
++                    {
++                        "model": "terminus1-q8",
++                        "choices": [],
++                        "usage": {"prompt_tokens": 12, "completion_tokens": 9},
++                        "timings": {"prompt_ms": 5.0, "predicted_ms": 40.0},
++                    },
++                ),
++            )
++        ]
++    )
++    params = GenerationParams(
++        temperature=0.0,
++        top_p=0.95,
++        top_k=0,
++        repeat_penalty=1.0,
++        max_tokens=256,
++        seed=7,
++        reasoning="on",
++    )
++    result = provider_with(server).complete(MESSAGES, params=params)
++
++    body = server.chat_bodies[0]
++    assert body["temperature"] == 0.0
++    assert body["top_p"] == 0.95
++    assert body["top_k"] == 0
++    assert body["repeat_penalty"] == 1.0
++    assert body["max_tokens"] == 256
++    assert body["seed"] == 7
++    assert body["stream_options"] == {"include_usage": True}
++
++    assert result.text == "4"
++    assert result.reasoning_text == "two plus two is four"
++    assert result.reasoning_tokens == 5  # counted by /tokenize, not guessed
++    assert result.finish_reason == "stop"
++    assert result.prompt_tokens == 12 and result.completion_tokens == 9
++    assert result.extra["timings"]["predicted_ms"] == 40.0
++    assert result.extra["gguf_sha256"] == "ab" * 32
++    assert result.extra["reasoning_requested"] == "on"
++    assert result.ttft_s is not None and result.first_answer_token_s is not None
++    assert result.ttft_s <= result.first_answer_token_s <= result.total_s
++    assert result.request == body
++
++
++def test_complete_omits_settings_that_were_not_given() -> None:
++    server = FakeServer([httpx.Response(200, content=sse_body(chunk(content="x", finish="stop")))])
++    result = provider_with(server).complete(MESSAGES, params=GenerationParams())
++    body = server.chat_bodies[0]
++    for key in ("temperature", "top_p", "top_k", "repeat_penalty", "max_tokens", "seed"):
++        assert key not in body
++    assert result.reasoning_tokens == 0
++
++
++def test_complete_reports_the_token_cap() -> None:
++    server = FakeServer(
++        [httpx.Response(200, content=sse_body(chunk(content="a a a", finish="length")))]
++    )
++    result = provider_with(server).complete(MESSAGES, params=GenerationParams(max_tokens=3))
++    assert result.finish_reason == "length"
++
++
++def test_complete_records_attempts_after_a_retry(monkeypatch) -> None:
++    monkeypatch.setattr("app.providers.openai_compat.time.sleep", lambda s: None)
++    server = FakeServer(
++        [
++            httpx.Response(503, text="loading model"),
++            httpx.Response(200, content=sse_body(chunk(content="ok", finish="stop"))),
++        ]
++    )
++    result = provider_with(server).complete(MESSAGES, params=GenerationParams())
++    assert result.text == "ok"
++    assert result.attempts == 2
++
++
++# ── selection ───────────────────────────────────────────────────────────────
++
++
++def test_default_backend_is_still_openrouter() -> None:
++    settings = Settings(_env_file=None, openrouter_api_key="k", generation_model="test/gen")
++    assert settings.llm_provider == "openrouter"
++    provider = build_provider(settings)
++    assert isinstance(provider, OpenRouterProvider)
++    assert generation_backend(settings) == "test/gen"
++
++
++def test_terminus_backend_is_selected_by_config() -> None:
++    settings = make_settings()
++    provider = build_provider(settings)
++    assert isinstance(provider, TerminusProvider)
++    assert isinstance(provider.delegate, OpenRouterProvider)
++    assert generation_backend(settings) == "terminus:terminus1-q8"
++
++
++def test_an_unknown_backend_is_rejected() -> None:
++    with pytest.raises(ValueError):
++        Settings(_env_file=None, llm_provider="ollama")
++
++
++# ── live check, opt-in ──────────────────────────────────────────────────────
++
++
++@pytest.mark.skipif(
++    not os.environ.get("TERMINUS_LIVE_URL"),
++    reason="set TERMINUS_LIVE_URL (e.g. http://localhost:8080/v1) with serve.sh running",
++)
++def test_live_server_answers_and_keeps_thinking_out() -> None:
++    settings = make_settings(terminus_base_url=os.environ["TERMINUS_LIVE_URL"])
++    with TerminusProvider(settings, delegate=RecordingDelegate()) as provider:
++        result = provider.complete(
++            [Message(role="user", content="Reply with the single word: ready")],
++            params=GenerationParams(temperature=0.0, max_tokens=32),
++        )
++    assert result.text.strip()
++    assert result.finish_reason in {"stop", "length"}
+diff --git a/backend/tools/ask.py b/backend/tools/ask.py
+index 49738f3..67753da 100644
+--- a/backend/tools/ask.py
++++ b/backend/tools/ask.py
+@@ -21,7 +21,7 @@ import textwrap
+ from app.config import ConfigError, get_settings
+ from app.db.connection import connect, describe
+ from app.generate.answer import plan_answer, stream_answer
+-from app.providers.openrouter import OpenRouterProvider
++from app.providers.factory import build_provider, generation_backend
+ from app.retrieve.audience import Role
+ from app.retrieve.pipeline import retrieve
+ 
+@@ -49,8 +49,9 @@ def run(args: argparse.Namespace) -> int:
+         print(str(exc), file=sys.stderr)
+         return 2
+ 
+-    provider = OpenRouterProvider(settings)
++    provider = build_provider(settings)
+     print(f"database   : {describe(settings)}")
++    print(f"generation : {generation_backend(settings)}")
+     print(f"question   : {args.question}")
+     print(f"role       : {args.role}")
+ 

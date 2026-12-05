@@ -1,0 +1,9 @@
+# Per-request generation settings by mode and model family. Terminus servers
+# are also launched with the same values (scripts/serve.sh), so request and
+# server agree. Settings a backend ignores are still recorded as requested.
+precise:
+  qwen:     {temperature: 0.0, reasoning: "off"}
+  terminus: {temperature: 0.0, top_p: 0.95, top_k: 0, repeat_penalty: 1.0, reasoning: "off"}
+reasoning:
+  qwen:     {temperature: 0.3, top_p: 0.95, top_k: 0, repeat_penalty: 1.05, reasoning: "on", reasoning_effort: high}
+  terminus: {temperature: 0.3, top_p: 0.95, top_k: 0, repeat_penalty: 1.05, reasoning: "on", reasoning_effort: high}

@@ -1,0 +1,56 @@
+# Models under test. A new Terminus variant (e.g. the ternary build) is one
+# new block plus TERMINUS_<VARIANT>_GGUF/_TEMPLATE/_SHA256 in ~/models/terminus.env.
+qwen37flash:
+  family: qwen
+  backend: openrouter
+  model_id: qwen/qwen3.7-flash
+  paid: true          # runs only with --allow-paid (user approval)
+terminus_q4:
+  family: terminus
+  backend: terminus
+  variant: q4
+  model_id: terminus1-q4
+  paid: false
+terminus_q8:
+  family: terminus
+  backend: terminus
+  variant: q8
+  model_id: terminus1-q8
+  paid: false
+# CPU-only latency run (quant_perf): same Q4 GGUF, CPU llama.cpp build, no GPU
+# offload. Run on a bulletin_rag subset only (--limit), not the full matrix.
+terminus_q4_cpu:
+  family: terminus
+  backend: terminus
+  variant: q4
+  model_id: terminus1-q4
+  paid: false
+  serve_args: ["--build", "build", "--ngl", "0"]
+# Long-context runs (suite long_context*, precise mode only). Same GGUFs; the
+# server is started with a larger context and, for 512k, a q8_0 KV cache
+# (f16 at 512k leaves under 1.3 GB free on the 12 GB GPU; 1M needs more memory
+# than the 16 GB RAM test machine has).
+terminus_q8_long:
+  family: terminus
+  backend: terminus
+  variant: q8
+  model_id: terminus1-q8
+  paid: false
+  serve_args: ["--ctx", "266240"]
+  timeout_s: 1800
+terminus_q4_long:
+  family: terminus
+  backend: terminus
+  variant: q4
+  model_id: terminus1-q4
+  paid: false
+  serve_args: ["--ctx", "266240"]
+  timeout_s: 1800
+terminus_q8_512k:
+  family: terminus
+  backend: terminus
+  variant: q8
+  model_id: terminus1-q8
+  paid: false
+  serve_args: ["--ctx", "528384", "--kv", "q8_0"]
+  timeout_s: 3600

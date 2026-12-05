@@ -1,0 +1,10 @@
+# Harness lint settings. items_src/ is authored data (long bilingual strings).
+line-length = 110
+target-version = "py312"
+extend-exclude = ["items_src"]
+
+[lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[lint.isort]
+known-first-party = ["t1eval", "items_src", "app"]
