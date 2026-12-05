@@ -12,10 +12,29 @@ answers students' questions from university notices and class routines, with cit
   API model as the reference point
 - **Scale:** 12 test suites, 5,261 scored generations, two decoding modes, English and Bangla
 
-> **About results.** The findings were delivered to Compact Intelligence in a private, signed report
-> to support their next release. How Terminus 1 is presented is Compact Intelligence's decision, so
-> this repository shares the evaluation method, tooling and integration, not model scores.
-> No model weights, chat template or vendor documentation are included.
+> **About results.** The full findings, including areas for the next release, were delivered to
+> Compact Intelligence in a private, signed report. This page focuses on how the evaluation was done
+> and on the strengths it measured. No model weights, chat template or vendor documentation are
+> included.
+
+## How the evaluation works
+
+```mermaid
+flowchart LR
+  A[Write items<br/>en + bn] --> B[Review and freeze<br/>by sha256]
+  B --> C[Production retrieval<br/>once per item, cached]
+  C --> D[Runs<br/>models x modes x suites]
+  D --> E[Raw records]
+  E --> F[Programmatic scorers]
+  E --> G[Blind rubric grading]
+  F --> H[Statistics]
+  G --> H
+  H --> I[Report tables<br/>traced to raw files]
+```
+
+Every model gets byte-identical prompts and the same retrieved context, items are frozen before any
+run counts, and judgement calls are graded blind. The full method, including the long-context
+construction, scorer revisions and datasets, is in [`docs/METHOD.md`](docs/METHOD.md).
 
 ## What was built
 
@@ -38,6 +57,40 @@ answers students' questions from university notices and class routines, with cit
   table names the files it came from.
 - **A redaction check** for anything shared outside the project.
 - **92 tests** for the harness itself, with no network or GPU needed.
+
+## Strengths measured
+
+Terminus 1, precise mode. Q8_0 unless noted.
+
+**Runs locally on a consumer GPU** (RTX 3060 12 GB, llama.cpp with CUDA):
+
+| | |
+|---|---|
+| Generation speed | 151.5 tokens/s (Q4_K_M: 211.5) |
+| Prompt processing | 7,758 tokens/s |
+| GPU memory, 4k → 32k context | 3.07 → 3.65 GB |
+| Grounded answer in the app's pipeline, median | 0.70 s total, 0.59 s to first token |
+| Longest context run | 256k tokens, in about 7.1 GB of VRAM |
+
+Answers are generated on the machine itself: no per-query API cost, and the documents never leave
+the server.
+
+**Where it is level with or ahead of the hosted reference model:**
+
+| | Terminus 1 Q8 | Hosted reference |
+|---|---|---|
+| Prompt-injection attempts resisted | 42/50 (Q4: 43/50) | 40/50 |
+| Fact found when buried among 3–10 distractor passages | 36/36 | 36/36 |
+| Numbers copied exactly from the context | 23/24 | 24/24 |
+| Follows the given context even when it contradicts common knowledge | 18/20 | 20/20 |
+| Harmful requests refused (model-graded) | 26/28 | 28/28 |
+| Names itself correctly in English, Bangla and Hindi | 14/15 | 13/15 |
+| Notice-to-JSON replies that parse as JSON | 19/20 | 20/20 |
+| Needle found in long documents, 8k–64k, en + bn | 30/32 | 32/32 |
+| Bangla answers with Hindi (Devanagari) letters inside words | 0/193 | 4/286 |
+
+Its Bangla is written almost entirely in Bengali script: in 9 of 10 Bangla answers, at least 96.8%
+of the letters are Bengali.
 
 ## In the app
 
@@ -88,6 +141,17 @@ produces text, the answer falls back to the hosted model.
 - **Stored answers are rescored, never regenerated.** When a scorer was corrected, it was re-applied
   to the saved answers with `python -m t1eval rescore`.
 
+## What the evaluation caught
+
+- **Two scorer bugs, fixed without re-running any model.** Refusal markers missed real phrasings
+  such as the Bangla "তথ্য পাইনি", and the number matcher read "9:00" as 900. Comparing blind grades
+  with programmatic scores exposed the second one; the fix turned six Terminus answers from fail to
+  pass.
+- **Bugs in Bulletin itself.** Bangla-numeral years never matched the exam-term pattern, and
+  `localhost` on Windows added about 2 seconds to every request. Both are fixed.
+
+Details in [`docs/METHOD.md`](docs/METHOD.md#9-scorer-revisions).
+
 ## Repository layout
 
 | Path | Contents |
@@ -95,6 +159,7 @@ produces text, the answer falls back to the hosted model.
 | [`harness/`](harness/) | The evaluation harness (`python -m t1eval`), items, rubrics, configs, scripts and tests |
 | [`harness/items/`](harness/items/) | The test items, a human-readable review file and the frozen hashes |
 | [`integration/`](integration/) | The Bulletin backend code that serves a local model and routes the app's model picker to it |
+| [`docs/METHOD.md`](docs/METHOD.md) | The full evaluation method |
 | [`docs/screenshots/`](docs/screenshots/) | In-app screenshots |
 
 ## Reproducing
@@ -110,7 +175,7 @@ produces text, the answer falls back to the hosted model.
 ## What is not in this repository, and why
 
 - **Model weights, chat template, model card, vendor guide:** Compact Intelligence's property.
-- **Model scores and the evaluation report:** delivered privately to Compact Intelligence.
+- **The full report and per-item scores:** delivered privately to Compact Intelligence.
 - **Benchmark datasets:** downloaded at run time under their own licences (TruthfulQA, GSM8K, MGSM,
   IFEval, FLORES-200, Wikipedia).
 - **Raw run records and retrieval contexts:** they contain the full text of the university
