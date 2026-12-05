@@ -99,10 +99,10 @@ retrieval, citations and clarification flow could be tried on a real device with
 
 <table>
   <tr>
-    <td align="center"><img src="docs/screenshots/01_model_picker.png" width="200"><br><sub>Model picker</sub></td>
-    <td align="center"><img src="docs/screenshots/01b_model_picker_bangla_ui.png" width="200"><br><sub>Model picker, Bangla interface</sub></td>
-    <td align="center"><img src="docs/screenshots/02_english_terminus_q8.png" width="200"><br><sub>Terminus 1 Q8: cited answer</sub></td>
-    <td align="center"><img src="docs/screenshots/06_english_absent_fact_terminus_q8.png" width="200"><br><sub>Terminus 1 Q8: says when the documents don't have the answer</sub></td>
+    <td align="center" valign="top" width="25%"><img src="docs/screenshots/01_model_picker.png" width="170" alt="Model picker"><br><sub>Model picker</sub></td>
+    <td align="center" valign="top" width="25%"><img src="docs/screenshots/01b_model_picker_bangla_ui.png" width="170" alt="Bangla interface"><br><sub>Bangla interface</sub></td>
+    <td align="center" valign="top" width="25%"><img src="docs/screenshots/02_english_terminus_q8.png" width="170" alt="Cited answer (Q8)"><br><sub>Cited answer (Q8)</sub></td>
+    <td align="center" valign="top" width="25%"><img src="docs/screenshots/06_english_absent_fact_terminus_q8.png" width="170" alt="Not in documents (Q8)"><br><sub>Not in documents (Q8)</sub></td>
   </tr>
 </table>
 
