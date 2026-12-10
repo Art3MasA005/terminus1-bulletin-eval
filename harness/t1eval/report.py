@@ -39,8 +39,8 @@ MODEL_ORDER = [
     "terminus_q8", "terminus_q4",
     "terminus_q8_long", "terminus_q4_long", "terminus_q8_512k", "terminus_q4_cpu",
 ]
-# Terminus pairs compared head to head: (a, b) means "a vs b". pq* is the second
-# checkpoint (9 Dec 2026); q* is the first build (5 Dec 2026).
+# Terminus pairs compared head to head: (a, b) means "a vs b". pq* and q* are two
+# pre-release checkpoints run on the same items.
 TERMINUS_PAIRS = [
     ("terminus_q4", "terminus_q8"),
     ("terminus_pq4", "terminus_pq8"),

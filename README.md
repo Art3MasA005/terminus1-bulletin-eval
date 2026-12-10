@@ -8,9 +8,8 @@ answers students' questions from university notices and class routines, with cit
 
 - **Evaluation partner:** Md. Yeasir Arafat, under an early-access agreement with Compact Intelligence
 - **Period:** 1–10 December 2026
-- **Models:** two Terminus 1 checkpoints, each as `Q8_0` and `Q4_K_M` (GGUF, local llama.cpp on an
-  RTX 3060): a first build (5 Dec) and the parent checkpoint Compact Intelligence supplied on 6 Dec,
-  run on 9–10 Dec on the same frozen items. A hosted API model is the reference point.
+- **Models:** Terminus 1 pre-release checkpoints as `Q8_0` and `Q4_K_M` (GGUF, local llama.cpp on an
+  RTX 3060), with a hosted API model as the reference point
 - **Scale:** 13 test suites, 8,242 scored generations, two decoding modes, English and Bangla
 
 > **About results.** The full findings, including areas for the next release, were delivered to
@@ -66,7 +65,7 @@ construction, scorer revisions and datasets, is in [`docs/METHOD.md`](docs/METHO
 
 ## Strengths measured
 
-Terminus 1 parent checkpoint, precise mode. Q8_0 unless noted.
+Terminus 1, latest pre-release checkpoint, precise mode. Q8_0 unless noted.
 
 **Runs locally on a consumer GPU** (RTX 3060 12 GB, llama.cpp with CUDA):
 
@@ -100,7 +99,6 @@ the server.
 
 Terminus 1 was integrated into Bulletin's backend and added to the app's model picker, so the same
 retrieval, citations and clarification flow could be tried on a real device with a local model.
-The screenshots below are from the parent checkpoint.
 
 <table>
   <tr>
@@ -144,9 +142,9 @@ produces text, the answer falls back to the hosted model.
   always reported apart from programmatic ones.
 - **Errors are not wrong answers.** API errors and server restarts are retried and logged, never
   scored.
-- **Same items for both checkpoints.** The second checkpoint ran on the same frozen items, prompts
-  and scorers as the first, so the two can be compared item by item. The hosted reference was not
-  re-run: its messages are byte-identical.
+- **Same items for every checkpoint.** Each pre-release checkpoint ran on the same frozen items,
+  prompts and scorers, so checkpoints can be compared item by item. The hosted reference ran once:
+  the messages it would receive are byte-identical.
 - **Stored answers are rescored, never regenerated.** When a scorer was corrected, it was re-applied
   to the saved answers with `python -m t1eval rescore`.
 

@@ -54,8 +54,8 @@ terminus_q8_512k:
   paid: false
   serve_args: ["--ctx", "528384", "--kv", "q8_0"]
   timeout_s: 3600
-# Second checkpoint (the vendor's parent checkpoint), evaluated on 9-10 Dec 2026 with
-# the same frozen items as the first build above. Env blocks TERMINUS_PQ4_*/PQ8_*.
+# A later pre-release checkpoint, run on the same frozen items as the variants above.
+# Env blocks TERMINUS_PQ4_*/PQ8_*.
 terminus_pq8:
   family: terminus
   backend: terminus

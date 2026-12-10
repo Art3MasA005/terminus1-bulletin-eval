@@ -10,8 +10,8 @@
 #                                    and KL divergence of Q4 against Q8. Env: PPL_CHUNKS (20),
 #                                    PPL_CTX (512), KLD_DIR (where the big Q8 logits file goes).
 #
-# QP_Q4 / QP_Q8 pick the env variants measured as "q4" / "q8" (default q4 / q8; the
-# second checkpoint is QP_Q4=pq4 QP_Q8=pq8). Output files keep the q4/q8 labels.
+# QP_Q4 / QP_Q8 pick the env variants measured as "q4" / "q8" (default q4 / q8;
+# for example QP_Q4=pq4 QP_Q8=pq8). Output files keep the q4/q8 labels.
 #
 # Results are JSON/CSV files in <outdir> (a Windows path under /mnt/c is fine).
 set -euo pipefail

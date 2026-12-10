@@ -18,12 +18,11 @@ served as the reference point.
 
 **Hardware:** Windows 11, Ryzen 7 5700X (8 cores), 16 GB RAM, RTX 3060 12 GB.
 
-**Two checkpoints.** The evaluation ran first on a 5 Dec build (variants `q8`, `q4`). Compact
-Intelligence then supplied its parent checkpoint, which ran on 9–10 Dec (variants `pq8`, `pq4`) on the
-same frozen items, with the same prompts, scorers and rubrics, on the same machine and llama.cpp
-build, so the two can be compared item by item. The hosted reference was not re-run, because the
-messages it would receive are byte-identical. For time, the parent checkpoint's Q4_K_M ran in precise
-mode only; its reasoning mode ran on Q8_0.
+**Checkpoints.** Each pre-release checkpoint Compact Intelligence supplied (config variants `q8`/`q4`
+and `pq8`/`pq4`) ran on the same frozen items, with the same prompts, scorers and rubrics, on the same
+machine and llama.cpp build, so checkpoints can be compared item by item. The hosted reference ran
+once, because the messages it would receive are byte-identical. For time, the latest checkpoint's
+Q4_K_M ran in precise mode only; its reasoning mode ran on Q8_0.
 
 Terminus is text-only, so the steps that need embeddings (bge-m3) or image reading stay on the hosted
 provider in every configuration. Only answer generation is compared.
@@ -151,7 +150,7 @@ win/tie/loss counts and exact McNemar tests on the same items in the same mode.
 
 ## 10. Scorer revisions
 
-Scorers were corrected twice during the first round; no scorer changed for the second checkpoint. After each fix, every stored answer was rescored
+Scorers were corrected twice during the evaluation. After each fix, every stored answer was rescored
 from its saved text (`python -m t1eval rescore`, with the previous file kept). No model was re-run.
 
 - **S1.** Refusal and "not in context" markers missed real phrasings, such as "does not state",
