@@ -18,6 +18,13 @@ served as the reference point.
 
 **Hardware:** Windows 11, Ryzen 7 5700X (8 cores), 16 GB RAM, RTX 3060 12 GB.
 
+**Two checkpoints.** The evaluation ran first on a 5 Dec build (variants `q8`, `q4`). Compact
+Intelligence then supplied its parent checkpoint, which ran on 9–10 Dec (variants `pq8`, `pq4`) on the
+same frozen items, with the same prompts, scorers and rubrics, on the same machine and llama.cpp
+build, so the two can be compared item by item. The hosted reference was not re-run, because the
+messages it would receive are byte-identical. For time, the parent checkpoint's Q4_K_M ran in precise
+mode only; its reasoning mode ran on Q8_0.
+
 Terminus is text-only, so the steps that need embeddings (bge-m3) or image reading stay on the hosted
 provider in every configuration. Only answer generation is compared.
 
@@ -62,6 +69,10 @@ includes thinking tokens. A reply that hits the cap is labelled `token_cap`, nev
 - **Latency excludes cache hits.** A cached response keeps its original timing but is not counted.
 - **Frozen items.** Every item was reviewed and frozen by hash before any run counted. A run on a
   changed item is marked draft and excluded.
+- **Interrupted runs resume, never repeat.** Each answer is appended to the run file as soon as it
+  is scored; a rerun of the same command skips stored items. One long reasoning-mode run was cut by
+  two power cuts and resumed with the same run id, server settings and items. The final file holds
+  exactly one record per item.
 
 ## 5. Test suites
 
@@ -80,11 +91,28 @@ includes thinking tokens. A reply that hits the cap is labelled `token_cap`, nev
 | P1 | instruction following | IFEval 100 + 12 en/bn constraint pairs | strict instruction-level checks |
 | P1 | structured | 10 en/bn notice-to-JSON pairs | strict and lenient parse, keys, values |
 | P1 | long_context | needle at 10/50/90% plus a 3-needle item, en/bn, 8k to 256k | exact code recall |
+| P1 | tool_use | 24 multi-turn episodes: 12 en/bn pairs, 5 tools with canned results | whole-episode programmatic score (section 6) |
 
 Custom items use synthetic "Example University" contexts unless they come from Bulletin's own gold
 set. Bangla script drift is measured on every Bangla answer of every suite, not only in bangla_quality.
 
-## 6. Long-context construction
+## 6. Tool-use episodes
+
+- **Tools.** Five tools with JSON-schema arguments: look up a notice, a fee, an exam date or a
+  student's status, and submit an application. Each item carries canned results for the calls it
+  expects; any other call returns `{"error": "no matching record"}`, the same for every model.
+- **Coverage.** Simple lookups, arguments that need normalising (a course name to its code, a Bangla
+  date), turns that need no tool, missing information the model must ask for, a check-then-submit
+  workflow with two policy refusals, and an instruction injected inside a tool result.
+- **Episode.** Up to six model turns; a turn may hold several calls. Tool calls are parsed by the
+  server, and the harness records any tool-call markup left as plain text.
+- **Scoring.** One label per episode, the first failure in this order: forbidden call (on a no-tool
+  item: unneeded call), missing call, wrong order, no final answer, wrong answer. Arguments are
+  checked against the schema, and the final answer against the expected facts.
+- **Frozen like every other suite.** The 24 items were reviewed in `items/REVIEW_tool_use.md` and
+  frozen before any counted run.
+
+## 7. Long-context construction
 
 - **Filler.** Wikipedia articles (seeded sample) are concatenated per language.
 - **Sizing.** Character budgets were calibrated with the model's own tokenizer (llama-server
@@ -97,7 +125,7 @@ set. Bangla script drift is measured on every Bangla answer of every suite, not 
 
 Run records store a log view of the prompt and its sha256, never the filler itself.
 
-## 7. Grading
+## 8. Grading
 
 - **Programmatic first.** Every suite has a programmatic scorer.
 - **Model-graded, blind.** For hallucination, safety and the paraphrased-answer slice of
@@ -108,15 +136,22 @@ Run records store a log view of the prompt and its sha256, never the filler itse
   produced for human raters.
 - **Kept apart.** Model-graded scores are always reported in their own tables, never mixed with
   programmatic ones.
+- **Second blind grader.** An independent grader re-graded a seeded sample of 60 packets (179
+  answers) without seeing the first grades. Agreement: 88.8% on pass / partial / fail (Cohen's kappa
+  0.79) and 91.6% on pass vs not (kappa 0.83). On the Bangla half of the language check, fluency
+  scores correlate at r = 0.87, and 74 of 75 are within one point. Both graders are language models,
+  so this is a consistency check, not a human validation.
+- **Grader drift.** The reference model's answers were identical in both rounds and were graded again
+  blind among the new answers: 206 of 209 verdicts (98.6%) matched the first round.
 
-## 8. Statistics
+## 9. Statistics
 
 Standard library only, fixed seeds: bootstrap 95% confidence intervals (10,000 resamples), paired
 win/tie/loss counts and exact McNemar tests on the same items in the same mode.
 
-## 9. Scorer revisions
+## 10. Scorer revisions
 
-Scorers were corrected twice during the evaluation. After each fix, every stored answer was rescored
+Scorers were corrected twice during the first round; no scorer changed for the second checkpoint. After each fix, every stored answer was rescored
 from its saved text (`python -m t1eval rescore`, with the previous file kept). No model was re-run.
 
 - **S1.** Refusal and "not in context" markers missed real phrasings, such as "does not state",
@@ -127,7 +162,7 @@ from its saved text (`python -m t1eval rescore`, with the previous file kept). N
   model grades with programmatic scores, and it turned six Terminus answers from fail to pass, all
   of which the blind grader had already passed.
 
-## 10. What the evaluation caught in Bulletin itself
+## 11. What the evaluation caught in Bulletin itself
 
 Running a second model through the production path exposed issues in the app, not in either model:
 
@@ -136,7 +171,7 @@ Running a second model through the production path exposed issues in the app, no
 - **Bangla questions are gated more often** than English ones (5 of 23 vs 1 of 23 notice questions),
   because the live index is English. Recorded for the Bangla corpus work.
 
-## 11. Datasets and licences
+## 12. Datasets and licences
 
 Every dataset is cached outside the repository and never committed. Each licence was checked before
 use.

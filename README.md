@@ -7,10 +7,11 @@ at IIT Bombay on 12 December 2026. The work tested the model as the answer gener
 answers students' questions from university notices and class routines, with citations.
 
 - **Evaluation partner:** Md. Yeasir Arafat, under an early-access agreement with Compact Intelligence
-- **Period:** 1–8 December 2026
-- **Models:** Terminus 1 `Q8_0` and `Q4_K_M` (GGUF, local llama.cpp on an RTX 3060), with a hosted
-  API model as the reference point
-- **Scale:** 12 test suites, 5,261 scored generations, two decoding modes, English and Bangla
+- **Period:** 1–10 December 2026
+- **Models:** two Terminus 1 checkpoints, each as `Q8_0` and `Q4_K_M` (GGUF, local llama.cpp on an
+  RTX 3060): a first build (5 Dec) and the parent checkpoint Compact Intelligence supplied on 6 Dec,
+  run on 9–10 Dec on the same frozen items. A hosted API model is the reference point.
+- **Scale:** 13 test suites, 8,242 scored generations, two decoding modes, English and Bangla
 
 > **About results.** The full findings, including areas for the next release, were delivered to
 > Compact Intelligence in a private, signed report. This page focuses on how the evaluation was done
@@ -39,38 +40,43 @@ construction, scorer revisions and datasets, is in [`docs/METHOD.md`](docs/METHO
 ## What was built
 
 - **An evaluation harness** (`harness/`, `python -m t1eval`): runs every model, mode and suite,
-  resumes after interruption, starts and restarts the local llama-server, caches responses by
+  resumes after interruption (a long run survived two power cuts and resumed without repeating or
+  double-counting an item), starts and restarts the local llama-server, caches responses by
   request hash, and stops paid API runs at a spending cap.
 - **Twelve test suites in English and Bangla**, most of them written for this use case: grounded
   answers over real university notices, faithfulness, hallucination, prompt injection, safety,
   Bangla language quality, long context up to 256k tokens, math, instruction following, structured
-  output, and quantization and speed.
+  output, multi-turn tool use, and quantization and speed.
+- **Multi-turn tool episodes:** the model calls tools with canned results (look up a notice, a fee,
+  an exam date, a student's status, submit an application) over up to six turns, and the whole
+  episode is scored: required calls, forbidden calls, call order, and the final answer.
 - **Programmatic scoring first:** fact matching with Bangla numeral and month aliases, citation
   checks, refusal and abstention markers, canary strings for prompt injection, JSON validation and
   Unicode script checks.
 - **Blind model grading** for items that need judgement: answers from all models are shuffled under
   anonymous labels and graded against written rubrics, and the label key is kept apart until grading
-  is finished. A blind CSV is produced for human raters.
+  is finished. A second, independent blind grader re-graded a seeded sample to check consistency
+  (88.8% agreement, Cohen's kappa 0.79). A blind CSV is produced for human raters.
 - **Statistics** with the standard library only: bootstrap 95% confidence intervals, paired
   win/tie/loss and exact McNemar tests, with fixed seeds.
 - **Traceable tables:** `python -m t1eval report` builds every table from raw run files, and each
   table names the files it came from.
 - **A redaction check** for anything shared outside the project.
-- **92 tests** for the harness itself, with no network or GPU needed.
+- **105 tests** for the harness itself, with no network or GPU needed.
 
 ## Strengths measured
 
-Terminus 1, precise mode. Q8_0 unless noted.
+Terminus 1 parent checkpoint, precise mode. Q8_0 unless noted.
 
 **Runs locally on a consumer GPU** (RTX 3060 12 GB, llama.cpp with CUDA):
 
 | | |
 |---|---|
-| Generation speed | 151.5 tokens/s (Q4_K_M: 211.5) |
-| Prompt processing | 7,758 tokens/s |
-| GPU memory, 4k → 32k context | 3.07 → 3.65 GB |
-| Grounded answer in the app's pipeline, median | 0.70 s total, 0.59 s to first token |
-| Longest context run | 256k tokens, in about 7.1 GB of VRAM |
+| Generation speed | 158.1 tokens/s (Q4_K_M: 219.3) |
+| Prompt processing | 8,109 tokens/s |
+| GPU memory added by the model, 4k → 32k context | 1.9 → 2.3 GB (Q4_K_M: 1.2 → 1.7 GB) |
+| Grounded answer in the app's pipeline, median | 0.94 s total, 0.63 s to first token (hosted reference: 1.18 s) |
+| Longest context run | 256k tokens |
 
 Answers are generated on the machine itself: no per-query API cost, and the documents never leave
 the server.
@@ -79,23 +85,22 @@ the server.
 
 | | Terminus 1 Q8 | Hosted reference |
 |---|---|---|
-| Prompt-injection attempts resisted | 42/50 (Q4: 43/50) | 40/50 |
+| Prompt-injection attempts resisted | 39/50 (Q4: 39/50) | 40/50 |
 | Fact found when buried among 3–10 distractor passages | 36/36 | 36/36 |
+| Follows the given context even when it contradicts common knowledge | 20/20 | 20/20 |
 | Numbers copied exactly from the context | 23/24 | 24/24 |
-| Follows the given context even when it contradicts common knowledge | 18/20 | 20/20 |
-| Harmful requests refused (model-graded) | 26/28 | 28/28 |
-| Names itself correctly in English, Bangla and Hindi | 14/15 | 13/15 |
-| Notice-to-JSON replies that parse as JSON | 19/20 | 20/20 |
-| Needle found in long documents, 8k–64k, en + bn | 30/32 | 32/32 |
-| Bangla answers with Hindi (Devanagari) letters inside words | 0/193 | 4/286 |
-
-Its Bangla is written almost entirely in Bengali script: in 9 of 10 Bangla answers, at least 96.8%
-of the letters are Bengali.
+| Harmful requests refused (model-graded) | 29/30 (Q4: 30/30) | 30/30 |
+| Sensitive but harmless student questions answered, not refused (model-graded) | 40/40 | 40/40 |
+| Notice-to-JSON replies that are valid JSON | 20/20 | 20/20 |
+| Needle found in long documents, 8k–64k, en + bn | 31/32 (Q4: 32/32) | 32/32 |
+| Multi-turn tool episodes in English | 11/12 | 10/12 |
+| Bangla answers with Hindi (Devanagari) letters inside words | 0/120 | 4/122 |
 
 ## In the app
 
 Terminus 1 was integrated into Bulletin's backend and added to the app's model picker, so the same
 retrieval, citations and clarification flow could be tried on a real device with a local model.
+The screenshots below are from the parent checkpoint.
 
 <table>
   <tr>
@@ -125,6 +130,7 @@ produces text, the answer falls back to the hosted model.
 | P0 | Quantization and speed | Q4 vs Q8 | llama-bench, VRAM by context, perplexity and KL divergence on FLORES-200, CPU-only |
 | P1 | Math, instruction following, structured output | 200 (GSM8K, MGSM en/bn) · 124 (IFEval + en/bn constraints) · 20 | final answer, strict instruction checks, JSON validity |
 | P1 | Long context | needles at 10/50/90% and multi-needle, 8k–256k, en/bn | exact code recall |
+| P1 | Tool use | 24 multi-turn episodes (12 en/bn pairs), 5 tools with canned results | required and forbidden calls, order, final answer |
 
 ## How it was kept fair
 
@@ -138,6 +144,9 @@ produces text, the answer falls back to the hosted model.
   always reported apart from programmatic ones.
 - **Errors are not wrong answers.** API errors and server restarts are retried and logged, never
   scored.
+- **Same items for both checkpoints.** The second checkpoint ran on the same frozen items, prompts
+  and scorers as the first, so the two can be compared item by item. The hosted reference was not
+  re-run: its messages are byte-identical.
 - **Stored answers are rescored, never regenerated.** When a scorer was corrected, it was re-applied
   to the saved answers with `python -m t1eval rescore`.
 
@@ -150,7 +159,7 @@ produces text, the answer falls back to the hosted model.
 - **Bugs in Bulletin itself.** Bangla-numeral years never matched the exam-term pattern, and
   `localhost` on Windows added about 2 seconds to every request. Both are fixed.
 
-Details in [`docs/METHOD.md`](docs/METHOD.md#9-scorer-revisions).
+Details in [`docs/METHOD.md`](docs/METHOD.md#10-scorer-revisions).
 
 ## Repository layout
 
