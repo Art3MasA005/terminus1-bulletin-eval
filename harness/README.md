@@ -48,13 +48,19 @@ python -m t1eval contexts --institution <uuid>   # production retrieval, embeddi
 python -m t1eval run --run-id <id> --models terminus_q8,terminus_q4 --modes precise,reasoning
 python -m t1eval run --run-id <id> --models qwen37flash --modes precise,reasoning --allow-paid
 python -m t1eval summary <id>
+python -m t1eval tools-build          # items/tool_use.jsonl + REVIEW_tool_use.md
+python -m t1eval tools-run --run-id <id> --models terminus_q8,terminus_q4 --modes precise,reasoning
 ```
+
+`tool_use` items are multi-turn episodes (the model calls tools, gets canned results and
+answers), so they run through `tools-run`, not `run`.
 
 Runs are resumable: rerunning the same command skips finished items. A
 crashed llama-server is restarted (max 3 per model/mode) and logged to
 `runs/<id>/incidents.jsonl`. Paid runs stop at the spend cap in `run.yaml`.
 
-Speed and memory (GPU otherwise idle; from WSL):
+Speed and memory (GPU otherwise idle; from WSL). `QP_Q4` / `QP_Q8` choose which variants
+are measured as q4 / q8 (for example `QP_Q4=pq4 QP_Q8=pq8`):
 
 ```
 bash scripts/quant_perf.sh bench <outdir>

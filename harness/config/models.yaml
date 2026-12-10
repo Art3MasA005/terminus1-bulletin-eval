@@ -54,3 +54,40 @@ terminus_q8_512k:
   paid: false
   serve_args: ["--ctx", "528384", "--kv", "q8_0"]
   timeout_s: 3600
+# Second checkpoint (the vendor's parent checkpoint), evaluated on 9-10 Dec 2026 with
+# the same frozen items as the first build above. Env blocks TERMINUS_PQ4_*/PQ8_*.
+terminus_pq8:
+  family: terminus
+  backend: terminus
+  variant: pq8
+  model_id: terminus1-pq8
+  paid: false
+terminus_pq4:
+  family: terminus
+  backend: terminus
+  variant: pq4
+  model_id: terminus1-pq4
+  paid: false
+terminus_pq4_cpu:
+  family: terminus
+  backend: terminus
+  variant: pq4
+  model_id: terminus1-pq4
+  paid: false
+  serve_args: ["--build", "build", "--ngl", "0"]
+terminus_pq8_long:
+  family: terminus
+  backend: terminus
+  variant: pq8
+  model_id: terminus1-pq8
+  paid: false
+  serve_args: ["--ctx", "266240"]
+  timeout_s: 1800
+terminus_pq4_long:
+  family: terminus
+  backend: terminus
+  variant: pq4
+  model_id: terminus1-pq4
+  paid: false
+  serve_args: ["--ctx", "266240"]
+  timeout_s: 1800

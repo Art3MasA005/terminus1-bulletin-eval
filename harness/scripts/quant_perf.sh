@@ -10,6 +10,9 @@
 #                                    and KL divergence of Q4 against Q8. Env: PPL_CHUNKS (20),
 #                                    PPL_CTX (512), KLD_DIR (where the big Q8 logits file goes).
 #
+# QP_Q4 / QP_Q8 pick the env variants measured as "q4" / "q8" (default q4 / q8; the
+# second checkpoint is QP_Q4=pq4 QP_Q8=pq8). Output files keep the q4/q8 labels.
+#
 # Results are JSON/CSV files in <outdir> (a Windows path under /mnt/c is fine).
 set -euo pipefail
 ENV_FILE="${TERMINUS_ENV:-$HOME/models/terminus.env}"
@@ -20,14 +23,17 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 CMD="${1:?bench|vram|ppl}"; OUT="${2:?outdir}"
 mkdir -p "$OUT"
 VARIANTS=(q4 q8)
+declare -A VAR_OF=([q4]="${QP_Q4:-q4}" [q8]="${QP_Q8:-q8}")
 
-gguf_of() { local k="TERMINUS_${1^^}_GGUF"; echo "${!k}"; }
+# Label (q4|q8) -> GGUF path of the variant chosen for it.
+gguf_of() { local k="TERMINUS_${VAR_OF[$1]^^}_GGUF"; echo "${!k}"; }
 
 meta() {
   { echo "{"
     echo "\"llama_cpp_commit\": \"$(git -C "$LLAMA" rev-parse HEAD)\","
     echo "\"gpu\": \"$(nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader | head -1)\","
     echo "\"cpu\": \"$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs)\","
+    echo "\"variants\": {\"q4\": \"${VAR_OF[q4]}\", \"q8\": \"${VAR_OF[q8]}\"},"
     echo "\"nproc\": $(nproc), \"at\": \"$(date -u +%FT%TZ)\""
     echo "}"; } > "$OUT/meta_$CMD.json"
 }
@@ -55,7 +61,7 @@ case "$CMD" in
         samples="$OUT/.samples_${v}_${ctx}"
         ( while :; do nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1; sleep 0.1; done ) > "$samples" &
         sampler=$!
-        bash "$HERE/serve.sh" --variant "$v" --mode precise --ctx "$ctx" --port 8091 --no-verify > "$OUT/.server_${v}_${ctx}.log" 2>&1 &
+        bash "$HERE/serve.sh" --variant "${VAR_OF[$v]}" --mode precise --ctx "$ctx" --port 8091 --no-verify > "$OUT/.server_${v}_${ctx}.log" 2>&1 &
         for _ in $(seq 1 120); do curl -sf http://127.0.0.1:8091/health >/dev/null && break; sleep 1; done
         # ~0.8 x ctx tokens of English filler (~4.3 chars/token), measured by the server itself.
         nchars=$(( ctx * 8 / 10 * 43 / 10 ))

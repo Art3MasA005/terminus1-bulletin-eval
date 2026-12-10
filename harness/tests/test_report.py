@@ -60,6 +60,33 @@ def test_report_counts_only_frozen_decided_ok(tmp_path, monkeypatch):
     assert "sha256" in md
 
 
+def test_tool_use_episodes_get_their_own_table_and_stay_out_of_p0_scope(tmp_path, monkeypatch):
+    monkeypatch.setenv("TERMINUS_EVAL_HOME", str(tmp_path))
+    run = tmp_path / "runs" / "t"
+    run.mkdir(parents=True)
+    path = run / "terminus_pq8__precise.jsonl"
+    p0 = _rec("terminus_pq8", "i1", True, total=1.0)
+    tools = []
+    for i, (passed, label, calls, unparsed) in enumerate(
+        [(True, "pass", 2, False), (False, "forbidden_call", 3, False), (False, "no_final_answer", 6, True)]
+    ):
+        r = _rec("terminus_pq8", f"tool-{i}", passed, total=500.0)
+        r.suite = "tool_use"
+        r.score = {"passed": passed, "label": label, "detail": {"n_calls": calls, "invalid_json": 0}}
+        r.diagnostics = {**r.diagnostics, "unparsed_tool_call": unparsed}
+        tools.append(r)
+    for rec in [p0, *tools]:
+        records.append(path, rec)
+    tables = report.build(["t"], graded=None, perf_dir=None, out_dir=tmp_path / "out")
+    data = json.loads((tmp_path / "out" / "data.json").read_text(encoding="utf-8"))
+    (t,) = data["tool_use"]
+    assert (t["n"], t["label_pass"], t["label_forbidden_call"], t["label_no_final_answer"]) == (3, 1, 1, 1)
+    assert (t["calls_total"], t["unparsed_tool_call_text"]) == (11, 1)
+    lat = next(r for r in data["latency"] if r["model"] == "terminus_pq8" and r["scope"] == "ALL")
+    assert lat["n"] == 1 and lat["total_p90"] == 1.0  # the 500 s tool episodes are not P0 answers
+    assert "| tool_use | terminus_pq8 | precise | 1/3 |" in tables.read_text(encoding="utf-8")
+
+
 def test_two_runs_with_the_same_model_and_mode_are_refused(tmp_path, monkeypatch):
     monkeypatch.setenv("TERMINUS_EVAL_HOME", str(tmp_path))
     for run_id in ("r1", "r2"):

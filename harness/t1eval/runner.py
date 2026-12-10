@@ -285,6 +285,8 @@ def run(
         default = cfg.suite_defaults.get("priority", "P0")
         suites = [s for s, v in cfg.suites.items() if v.get("priority", default) == "P0"]
     items = select(load_items(), suites, ids, limit)
+    if any(i.scorer == "tool_use" for i in items):
+        raise ValueError("tool_use items are multi-turn: run them with `python -m t1eval tools-run`")
     run_dir = eval_home() / "runs" / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
     frozen = manifest()

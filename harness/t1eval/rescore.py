@@ -50,7 +50,8 @@ def rescore_file(path: Path, items: dict, rev: str) -> Counter:
             out.append(line)
             continue
         item = items.get(rec.item_id)
-        if rec.status != "ok" or item is None or item.sha() != rec.item_sha:
+        # tool_use episodes are scored from their transcript (tooluse.rescore_records).
+        if rec.status != "ok" or item is None or item.sha() != rec.item_sha or item.scorer == "tool_use":
             changes["skipped"] += 1
             out.append(line)
             continue

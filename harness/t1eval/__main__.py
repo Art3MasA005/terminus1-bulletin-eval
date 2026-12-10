@@ -48,6 +48,13 @@ def main(argv: list[str] | None = None) -> int:
     hc.add_argument("--runs", nargs="+", required=True)
     rs = sub.add_parser("rescore", help="re-apply current scorers to stored answers (no generation)")
     rs.add_argument("runs", nargs="+")
+    sub.add_parser("tools-build", help="build items/tool_use.jsonl and items/REVIEW_tool_use.md only")
+    tr = sub.add_parser("tools-run", help="run the tool_use suite (multi-turn tool episodes)")
+    tr.add_argument("--run-id", required=True)
+    tr.add_argument("--models", required=True)
+    tr.add_argument("--modes", default="precise")
+    tr.add_argument("--ids", default="")
+    tr.add_argument("--allow-paid", action="store_true", help="permit paid API models (needs user approval)")
     rd = sub.add_parser("redact-check", help="flag private data in files meant for the vendor")
     rd.add_argument("paths", nargs="+")
     args = parser.parse_args(argv)
@@ -127,6 +134,29 @@ def main(argv: list[str] | None = None) -> int:
 
         for name, changes in rescore(args.runs).items():
             print(f"{name}: {changes}")
+    elif args.cmd == "tools-build":
+        from t1eval.tooluse import build as build_tools
+
+        n, review = build_tools()
+        print(f"tool_use {n} items; review: {review}")
+    elif args.cmd == "tools-run":
+        import logging
+
+        from t1eval import config, tooluse
+
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+        split = lambda s: [x for x in s.split(",") if x]  # noqa: E731
+        run_dir = tooluse.run(
+            config.load(),
+            run_id=args.run_id,
+            model_keys=split(args.models),
+            modes=split(args.modes),
+            ids=split(args.ids) or None,
+            allow_paid=args.allow_paid,
+        )
+        from t1eval.summary import summarize
+
+        print(summarize(run_dir))
     elif args.cmd == "redact-check":
         from pathlib import Path
 

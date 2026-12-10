@@ -34,15 +34,30 @@ from t1eval.stats import mcnemar_exact, paired, proportion_ci, quantile
 BASELINE = "qwen37flash"
 # Display order; models not listed sort after these, alphabetically.
 MODEL_ORDER = [
-    "qwen37flash", "terminus_q8", "terminus_q4",
+    "qwen37flash", "terminus_pq8", "terminus_pq4",
+    "terminus_pq8_long", "terminus_pq4_long", "terminus_pq4_cpu",
+    "terminus_q8", "terminus_q4",
     "terminus_q8_long", "terminus_q4_long", "terminus_q8_512k", "terminus_q4_cpu",
 ]
+# Terminus pairs compared head to head: (a, b) means "a vs b". pq* is the second
+# checkpoint (9 Dec 2026); q* is the first build (5 Dec 2026).
+TERMINUS_PAIRS = [
+    ("terminus_q4", "terminus_q8"),
+    ("terminus_pq4", "terminus_pq8"),
+    ("terminus_pq8", "terminus_q8"),
+    ("terminus_pq4", "terminus_q4"),
+]
+TERMINUS_MAIN = ["terminus_pq8", "terminus_pq4", "terminus_q8", "terminus_q4"]
 DRIFT_THRESHOLD = 0.8  # a bn prose answer with < 80% Bengali letters counts as drifted
 PROSE_MIN_LETTERS = 30  # shorter answers (a copied date or course code) are not judged for drift
 # P1 suites. "ALL" rows pool the P0 suites only, so adding P1 never changes them.
-P1_SUITES = {"math", "ifeval", "instruction_following", "structured"}
+# tool_use is P1 in config/suites.yaml; its multi-turn episodes must stay out of the P0 "ALL" scope
+# (latency and pairing there are per single answer).
+P1_SUITES = {"math", "ifeval", "instruction_following", "structured", "tool_use"}
 # Long-context configs (bigger server context) pair with the API baseline.
-LONG_MODELS = ["terminus_q8_long", "terminus_q4_long", "terminus_q8_512k"]
+LONG_MODELS = [
+    "terminus_pq8_long", "terminus_pq4_long", "terminus_q8_long", "terminus_q4_long", "terminus_q8_512k",
+]
 
 
 def is_p1(suite: str) -> bool:
@@ -246,11 +261,10 @@ def paired_tables(data: Data, out: dict) -> list[str]:
     lines = ["## Paired comparisons (programmatic, same items, same mode)", ""]
     pairs: list[tuple[str, str]] = []
     models = {m for m, _ in data.recs}
-    for t in ("terminus_q8", "terminus_q4"):
+    for t in TERMINUS_MAIN:
         if BASELINE in models and t in models:
             pairs.append((t, BASELINE))
-    if {"terminus_q4", "terminus_q8"} <= models:
-        pairs.append(("terminus_q4", "terminus_q8"))
+    pairs += [(a, b) for a, b in TERMINUS_PAIRS if {a, b} <= models]
     for t in LONG_MODELS:
         if BASELINE in models and t in models:
             pairs.append((t, BASELINE))
@@ -374,6 +388,47 @@ def latency(data: Data, out: dict) -> list[str]:
             "backend's own tokenizer and are not comparable across model families.",
         ]
     )
+
+
+TOOL_LABELS = ["pass", "forbidden_call", "unneeded_call", "missing_call", "wrong_order", "no_final_answer",
+               "answer_wrong"]
+
+
+def tool_use(data: Data, out: dict) -> list[str]:
+    """Outcome labels of the multi-turn tool episodes (programmatic, whole episode)."""
+    lines = ["## Tool use: episode outcomes (programmatic)", ""]
+    rows, js = [], []
+    for key in _order(data.recs):
+        rs = [r for r in data.recs[key] if r.suite == "tool_use" and r.item_frozen]
+        if not rs:
+            continue
+        ok = [r for r in rs if r.status == "ok"]
+        labels = Counter((r.score or {}).get("label") for r in ok)
+        calls = [(r.score or {}).get("detail", {}).get("n_calls", 0) for r in ok]
+        bad_json = sum((r.score or {}).get("detail", {}).get("invalid_json", 0) for r in ok)
+        unparsed = sum(bool(r.diagnostics.get("unparsed_tool_call")) for r in ok)
+        row = {"model": key[0], "mode": key[1], "n": len(ok), "errors": len(rs) - len(ok),
+               **{f"label_{k}": labels.get(k, 0) for k in TOOL_LABELS},
+               "calls_total": sum(calls), "invalid_json_args": bad_json, "unparsed_tool_call_text": unparsed}
+        js.append(row)
+        rows.append([key[0], key[1], str(len(ok)), *(str(labels.get(k, 0)) for k in TOOL_LABELS),
+                     f"{sum(calls) / len(calls):.1f}" if calls else "–", str(bad_json), str(unparsed),
+                     str(len(rs) - len(ok))])
+    out["tool_use"] = js
+    if not rows:
+        return lines + ["No tool_use records."]
+    lines += _table(
+        ["Model", "Mode", "Episodes", *TOOL_LABELS, "Calls / episode", "Bad JSON args",
+         "Tool call left as text", "Errors"],
+        rows,
+    )
+    lines += [
+        "",
+        "One label per episode, first failure in this order: forbidden call (on a no-tool item: unneeded "
+        "call), missing call, wrong order, no final answer, wrong answer. Tool call left as text: the final "
+        "reply contains tool-call markup the server did not parse into a call.",
+    ]
+    return lines
 
 
 def stops(data: Data, out: dict) -> list[str]:
@@ -808,6 +863,7 @@ def build(run_ids: list[str], *, graded: str | None, perf_dir: Path | None, out_
         by_kind(data, out),
         long_context(data, out),
         p1_details(data, out),
+        tool_use(data, out),
         latency(data, out),
         stops(data, out),
         bangla(data, out),

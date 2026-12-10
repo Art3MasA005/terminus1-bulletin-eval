@@ -16,6 +16,8 @@ suites:
   ifeval: {priority: P1, max_tokens: {precise: 2048, reasoning: 8192}}
   instruction_following: {priority: P1}
   structured: {priority: P1}
+  # Multi-turn tool episodes; run with `python -m t1eval tools-run`. max_tokens is per model turn.
+  tool_use: {priority: P1}
   long_context: {priority: P1, max_tokens: {precise: 128, reasoning: 4096}}
   long_context_512k: {priority: P1, max_tokens: {precise: 128, reasoning: 4096}}
   long_context_1m: {priority: P1, max_tokens: {precise: 128, reasoning: 4096}}
